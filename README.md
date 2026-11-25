@@ -95,9 +95,13 @@
     dryRun: false            # true = 判定/限流/日志全部照走，但不真的投递（验证用）
     allowExternalState: true # 0.3.1：绝对路径的 logFile/budgetFile 是否允许落在 DSH_HOME 外。
                              # 默认放行（把日志放收集目录是合法用法）；".." 穿越一律拒绝。
-                             # 设 false 则强制钉在 DSH_HOME 内
+                             # 设 false 则强制钉在 DSH_HOME 内。
+                             # 0.3.2：相对路径按 DSH_HOME 解析（不再写宿主的 cwd），
+                             # 因此 strict 模式对相对路径也真正生效了
     verifyPromptSection: true  # 0.3.1：arm 后延迟读一次装配结果，段落被 complete:true
-                             # 吞掉时打 CONTRACT DRIFT（见「已知限制」）
+                             # 吞掉时打 CONTRACT DRIFT（见「已知限制」）。
+                             # 0.3.2：优先读 layers（不触发第三方 hook），并正向记
+                             # `prompt section verify: ok (source=layers|assemble)`
 ```
 
 配置做严格解析：`maxNudgesPerHour: 0` 是**关闭补写**，不会被默认值吞成 3；`delayMs: "abc"` 这类非法值回落到默认值；`enabled: "false"`（字符串）与 `false` 等价。布尔键只承认 `true/false/1/0/on/off/yes/no`，`enabled: "flase"` 这类拼错会被记成 config issue（行为仍按真值走，所以要留意日志）。
@@ -148,9 +152,11 @@
 
 只想验证判定链、不想真的多跑一轮模型时，把 `dryRun` 打开，日志会写 `nudge DRY-RUN: would deliver turn=N` 并停在那里（既不投递，也不占小时预算）。
 
-`version=` 是进程里真正加载的版本号（从包自身 `package.json` 读）——**升级后先看这一行**，不要靠「某个日志字段有没有」推断跑的是哪一版（0.1.4 与 0.1.5 都打过 `sawStart`，这个推断会错）。
+`version=` 是进程里真正加载的版本号（从包自身 `package.json` 读）——**升级后先看这一行**，不要靠「某个日志字段有没有」推断跑的是哪一版（0.1.4 与 0.1.5 都打过 `sawStart`，这个推断会错）。**0.3.2 起另看 `fp=`**：`version` 是手写的，改代码忘了升版就对不上（0.3.1 的日志里真出现过 `version=0.3.0` 却含 0.3.1 独有日志的段落）；`fp` 是入口文件的 sha1 前 8 位，不会撒谎。同行的 `profile=` 在桌面端恒为 `?` —— Electron 主进程不导出 `DSH_PROFILE*`（只有工具子进程有），要区分 desktop/headless 只能靠 `dshHome` 或进程命令行。
 
 排查常用短语：`config issue`（配置写错，插件仍启用）、`skip scope`（被 `sessionScope` 过滤掉的会话，括号里写明是 `header says subagent` 还是 `no header (headerlessScope=out)`）、`scope fallback`（`headerlessScope: 'root'` 时靠 id 形态放行的会话，首次记一行）、`guard NOT armed (fail-closed`（同名 prompt 段落已被占用，插件整体不启用，不再谎报 armed）、`inbox already holds a pending turn-recovery nudge`（队列里已有一笔，未重复投递）、`turn/start not observed`（热加载中途，不判定）、`NOT ours`（同来源但 id 对不上，已忽略；0.2.5 起不再因此清在途标记）、`LATE, from guardIds`（认领超时后才到，仍按补写回合处理）、`DISCARDED by host`（用户停止，补写被丢弃）、`is not an in-flight nudge`（丢弃事件里的 id 不是我们的在途补写）、`origin=… lastSource=… not in nudge sources`（来源闸门拦下的空回合，例如社交桥 / 纯 runtime-context / 纯 notice；0.2.7 起两个字段分开写）、`empty turn with no user/message at all`（整回合没有任何来源消息，默认不补写，见 `allowOriginless`）、`nudge LOST: agent disposed before delivery`（0.3.0：会话在补写落地前被销毁，不再"提前 flush"，计 `lost`）、`nudge LOST`（排上却没落地：定时器被替换、或截止时刻已过；`stats` 的 `lost` 与它对应）、`background producer namespace`（会话 id 落在 `backgroundSessionPatterns` 里，后台评审/巡检会话一律不补写）、`a tool concluded this turn`（工具有 `concludesTurn`，回合是被工具收尾的，例如取消计划评审）、`state file NOT owned by turn-recovery`（自定义状态文件属于别人，已拒绝写入/压缩）、`CONTRACT DRIFT`（宿主出现了未知的 `reason.kind`，每个 kind 只报一次）、`kind=… not in nudgeKinds`（该回合原因不在允许补写的集合里，例如 aborted / error）、`turn/start missing for turn N`（事件丢失但计数是干净的，仍会判定）、`SUSPICIOUS: turn=N`（判成非空却没有任何 assistant 消息，说明计数有回归）、`host api: …`（加载自检，`MISSING` 表示宿主接口对不上）、`a nudge is already awaiting claim`（上一笔还没被认领）、`skipped:in-flight`（本回合没排上，因为上一笔仍在途 —— 不算「已补过」）、`turn N already handled`（该回合确实排过或确实被限流）、`DROPPED: turn moved on`（定时器到点时会话已进入下一回合）、`stop chaining`（补写回合又空，按设计不再连环）、`budget exhausted`（本小时额度用完）、`guard ids compacted` / `budget compact skipped`（状态文件压缩结果）、`log rotate skipped: file does not look like`（`logFile` 配到了别的文件，拒绝轮转它）。
+
+0.3.2 新增/变更的短语：`prompt section verify: ok (source=layers|assemble)`（自检通过，`source` 说明读的是 layers 还是回落 assemble）、`prompt section verify: skipped (原因)`（读不到装配结果，既不算通过也不算失败）、`degraded contract: …`（清理/撤销通道缺失，只降级不停摆）、`guard armed (…, degraded=…)`（降级启动，补写仍工作）、`guard NOT armed (fail-closed: host contract missing -> session/event)`（判定通道缺失，整插件不启用）、`log file NOT owned by turn-recovery -> became a symlink`（自定义日志路径被换成符号链接，已回落默认）、`note: profile marker unavailable`（宿主不导出 `DSH_PROFILE*`，`profile=?` 无法区分 desktop/headless）、`CONTRACT DRIFT: nudgeSkipTools [...] never observed`（50 回合内从未见到白名单里的工具名，宿主可能改名了）、`fp=`（激活行里的代码指纹，`lib/index.js` 的 sha1 前 8 位，用于核对「日志版本 = 代码版本」）。
 
 ## 实现约束
 
@@ -161,12 +167,14 @@
   3. 而 `dsh-settings` 投影表单时**直接读** `schema.type` / `schema.dict` / `schema.meta.volatile`，没有上面那层判别保护 —— 一个形状不对的 `Config` 有可能让设置页报错。
   本包零依赖，装进 profile 后也解析不到 `schemastery`（更不能 import `@deepseek-ai/*`）。与其导出一个「在 A 路径像 schema、在 B 路径像垃圾」的对象，不如不导出，把校验放在加载期日志里：错了能看见，也不会让设置页崩。
 - 所有逻辑包在 try/catch 里：任何异常只写日志，不向上抛，不会拖垮宿主回合。
-- 宿主门槛 `engines.dsh = ">=0.2.1-rc.1 <0.4.0-0"`（0.2.6 起上界从 `<0.3.0-0` 放宽；0.3.0 已把正文与本行统一，**0.3.x 本身未实测**，只在 0.2.2-rc.5 上验证过）：本插件用到的宿主 API 在 `0.2.1-rc.1` / `rc.2` / `rc.3` / `rc.4` / `rc.5` 里实现完全一致（rc.3 / rc.4 / rc.5 的 `dsh-system-prompt` / `dsh-agent` / `dsh-session` / `dsh-agent-loop` / `dsh-app-boot` 的 `lib/index.js` sha256 逐字节相同），所以门槛只设到 rc.1。**不要写成 `>=0.2.1`**——semver 里预发布版本不满足不含预发布标识的同段范围，`0.2.1-rc.3` 对 `>=0.2.1` 判为 `false`，会连 rc 版本一起挡掉。上界必须带 `-0`：宿主用 `semver` 的 `includePrerelease: true` 判定门槛，写成 `<0.4.0` 时 `0.4.0-alpha.1` 也会被判为满足（实测 `semver.satisfies('0.3.0-alpha.1', '>=0.2.1-rc.1 <0.3.0', {includePrerelease:true}) === true`），插件会带着未验证的假设加载到下一主线；`-0` 是显式的预发布截断。`scripts/check-metadata.mjs` 会强制检查这个写法。门槛不满足时宿主会把整个 bundle 静默跳过（启动只留一行 `skipping profile bundle`）。**0.3.1 起另有一道运行期兜底**：`agent` 生命周期 / `agent/inbox/discarded` / `session/event` 任一订阅失败都记入 `contractIssues`，arm 时直接 `guard NOT armed (fail-closed: host contract missing -> …)`，不再"看起来在跑、实际上撤不掉补写"。
+- 宿主门槛 `engines.dsh = ">=0.2.1-rc.1 <0.4.0-0"`（0.2.6 起上界从 `<0.3.0-0` 放宽；0.3.0 已把正文与本行统一，**0.3.x 本身未实测**，只在 0.2.2-rc.5 上验证过）：本插件用到的宿主 API 在 `0.2.1-rc.1` / `rc.2` / `rc.3` / `rc.4` / `rc.5` 里实现完全一致（rc.3 / rc.4 / rc.5 的 `dsh-system-prompt` / `dsh-agent` / `dsh-session` / `dsh-agent-loop` / `dsh-app-boot` 的 `lib/index.js` sha256 逐字节相同），所以门槛只设到 rc.1。**不要写成 `>=0.2.1`**——semver 里预发布版本不满足不含预发布标识的同段范围，`0.2.1-rc.3` 对 `>=0.2.1` 判为 `false`，会连 rc 版本一起挡掉。上界必须带 `-0`：宿主用 `semver` 的 `includePrerelease: true` 判定门槛，写成 `<0.4.0` 时 `0.4.0-alpha.1` 也会被判为满足（实测 `semver.satisfies('0.3.0-alpha.1', '>=0.2.1-rc.1 <0.3.0', {includePrerelease:true}) === true`），插件会带着未验证的假设加载到下一主线；`-0` 是显式的预发布截断。`scripts/check-metadata.mjs` 会强制检查这个写法。门槛不满足时宿主会把整个 bundle 静默跳过（启动只留一行 `skipping profile bundle`）。**0.3.1 起的运行期兜底（0.3.2 分级）**：`session/event` 订阅失败属**判定通道**缺失 → `guard NOT armed (fail-closed: host contract missing -> session/event)`，整插件不启用；`agent` 生命周期 / `agent/inbox/discarded` 属**清理/撤销通道** → 只降级，记 `guard armed (…, degraded=…)` 后照常补写（agents 表另有 `backfillAgents()`，`deliver()` 另有存活闸）。0.3.1 把两类一视同仁地停摆，会让一次订阅抖动同时废掉补写与收尾指令，属把降级误升级成停摆。
 - **升级宿主前请先看门槛**：`<0.4.0-0` 的上界（0.2.6 起从 `<0.3.0-0` 放宽）意味着宿主升到 0.4.0（含 `0.4.0-alpha*` / `0.4.0-beta*`）时本插件会**静默不加载**（`dsh-app-boot` 只往 stderr 写一行 `skipping profile bundle`）。0.2.5 的上界是 `<0.3.0-0`，所以 DSH 一升到 0.3.x 就会这样消失。请先看日志首行 `plugin activated: ... version=...` 与紧随其后的 `host api: ...` 自检行：没有它们就是没加载或没接上。跨 0.4 需要重新适配后再改上界。
 - `inject = ['systemPrompt']` 是 cordis 的**硬依赖**，不做「可选依赖」改造：本版本 `@deepseek-ai/cordis` 的 `Inject.resolve` 只接受「数组」或「name → config 映射」，没有 `required`/`optional` 语义；写成 `{ optional: [...] }` 会被当成「等一个叫 optional 的服务」，插件将永不激活。
 
 ## 已知限制
 
+- **0.3.2：`profile=` 在桌面端不可用**。`DSH_PROFILE` / `DSH_PROFILE_NAME` / `DSH_ACTIVE_PROFILE` 只出现在工具子进程里，Electron 主进程一个都没有（0.3.1 实测 11/11 次激活全是 `profile=-`，且只有测试日志因为继承了 shell 环境才显示 `desktop` —— 那一段本身就是测试污染的来源）。现在显式写 `profile=?` 并附一行 `note: profile marker unavailable`。要区分 desktop / headless，看 `dshHome` 与进程命令行，或给宿主进程单独注入环境变量。
+- **0.3.2：日志与测试的边界**。0.3.1 时代有一次测试跑批因为 `logFile` 被判「不在 DSH_HOME 内」而回落，把 1,442 行测试日志写进了**真实**的 `$DSH_HOME/logs/turn-recovery.log`（合成会话 id `1002…1431`、`delayMs=5ms`），使 `claimed` 计数里 9 条其实是测试、只有 1 条是真机流量。现在测试 rig 默认接管 `DSH_HOME` 指向自己的临时目录。统计真机数据时请按 `version=` + 时间双切片，并排除纯数字会话 id。
 - **会话状态是双索引**：`state` 是 WeakMap（按 session 对象身份，快路径），另有有界（500 条）的 `stateById`（按 `session.id`，兜底）。宿主在某些代码路径上会给出不同的 session 实例；只按对象身份索引时，`turn/start` 与 `turn/end` 会落在两份状态上，`sawTurnStart` 恒为 false、判定链整体静默早退（只留一行 `turn/start not observed`）。现在两个索引同时写，`agent/disposed` 时同时清。
 - **补写只在「人类发起」的回合里发生（0.2.7 来源闸门）**：`turn/end` 会检查本回合的 `source.kind`，只有落在 `nudgeSources`（默认等于前台白名单 `user` / `agent-message`）里才补写。原因是社交桥（`source.kind='wechat-social-bridge'`, `form='relay'`）这类会话里，桥接器会把模型输出发回给真实的微信/QQ 联系人 —— 插件往这种会话塞一句"请直接输出纯文本"，等于**替你对外发言**。需要给桥接对话也保留保护时，把该 kind 写进 `nudgeSources` 显式开启。
 

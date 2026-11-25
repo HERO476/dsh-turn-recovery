@@ -7,6 +7,82 @@
 > `@nlflora/dsh-empty-turn-guard`）冲突，自 0.2.0 起更名为 `dsh-turn-recovery`。0.1.x 及更早的条目保留旧名原文，
 > 其提到的 `plugin:empty-turn-guard`、`empty-turn-guard.log` 等标识在 0.2.0 起分别改为 `plugin:turn-recovery`、`turn-recovery.log`。
 
+## [0.3.2] - 2026-11-25
+
+**0.3.1 的缺陷修复版（含一处数据破坏回归）**。三方评审（架构 / 安全 / 验收）在
+DSH 0.2.2-rc.5 上复核 0.3.1 的真机行为，结论：判定层与 A 段落正常，但 0.3.1
+新引入的三处改动有真缺陷。单测 112 → **119 例**。
+
+### 修复（数据安全，阻断级）
+- **`stateFileOwned()` 的所有权判据污染了 budget 侧（回归，可复现数据破坏）**：
+  0.3.1 为追溯老 guard-ids.log 加的「首行形如 `{"sid","id","at"}` 即认领」判据，
+  被加在了 **budget 与 guard 共用**的函数里。于是一个 2.2 MB、首行恰好是
+  `{sid,id,at}` 的外部采集日志会被 `compactBudget` 整份重写：
+  **2,228,670 B → 458,048 B、26,000 条记录归零、还写了 OWN_MARK 并在外部目录里
+  建了 guard-ids.log**。同一个 fixture 在 0.3.0 上是安全的（字节不变 + `NOT owned`），
+  属纯回归。现在判据按角色分开：`stateFileOwned(file, isDefault, kind)`，
+  budget 侧只认 OWN_MARK，guard 侧才接受记录形状。
+- **相对路径绕过 `allowExternalState:false`**：`withinHome()` 对非绝对路径直接
+  返回 true，于是 `logFile: "rel/x.log"` 既不报错也不被拦，文件写进**宿主进程
+  cwd**（桌面端可能是安装目录）。现在相对路径按 DSH_HOME 解析（`resolveStatePath`），
+  既受 strict 模式约束，也不再逃到 cwd。
+- **`looksLikeOurLog()` 判据过宽**：0.3.1 只要求首 20 字节是 `[YYYY-`，任何
+  `[ISO] msg` 风格的外部日志都会被认领并持续追加。现在要求首行同时命中本插件的
+  短语词表（`OUR_LOG_HEAD`）。
+- **日志路径 TOCTOU**：归属校验只在首次写入前跑一次；现在 `maybeRotate()` 每
+  `LOG_ROTATE_CHECK_MS` 复查一次 `lstat`，发现路径变成符号链接就回落默认。
+
+### 修复（契约与可观测性）
+- **`injectInstruction:false` 每次启动误报 CONTRACT DRIFT（回归）**：
+  该配置下根本没注册段落，0.3.1 仍会在 400ms 后打「段落缺席」，正好毁掉这条
+  日志的信噪比。自检入口现在先判 `cfg.injectInstruction`。
+- **`guard NOT armed (fail-closed: host contract missing …)` 结构性不可达**：
+  `session/event` 订阅失败的 catch 里紧跟 `return`，`apply()` 提前结束，
+  末尾的 `tryArm()` 永不执行 —— 行为 fail-closed 没错，但那行承诺不可达。
+  现在只记录、不早退。
+- **fail-closed 分级**：`agent` 生命周期 / `agent/inbox/discarded` 属清理/撤销通道
+  （agents 表另有 `backfillAgents()`，`deliver()` 另有存活闸），缺失只该降级。
+  现在它们进 `degradedIssues`，arm 时记 `guard armed (…, degraded=…)`，
+  不再把降级误升级成「补写 + 收尾指令一起停摆」。
+- **自检不再触发第三方 hook**：0.3.1 用 `assemble({})` 做自检，而本机
+  `dsh-purge-community` 改写了 `prompt.assemble`（每次调用写日志 + 读磁盘）、
+  `dsh-memory` 每次 assemble 跑一次 `graph.timeline` 召回；且 waterfall 抛错时
+  只落 `verify failed`，真缺席时反而拿不到 CONTRACT DRIFT（假阴性）。
+  现在优先用 `systemPrompt.layers.merge(undefined, l => l.sections).get(name)`
+  读（不跑 waterfall），读不到才回落 `assemble()`，并标注 `source=layers|assemble`。
+- **自检成功也留一行**：`prompt section verify: ok (source=…)` / `: skipped (…)`。
+  0.3.1 只在失败时写日志，于是「没报错」既可能是通过、也可能是没跑。
+- **`profile=` 在桌面端恒为 `-`**：Electron 主进程不导出 `DSH_PROFILE*`
+  （实测 11/11 次激活；该变量只出现在工具子进程里）。现在写 `profile=?` 并补一行
+  `note: profile marker unavailable …`，不再让人误读成"已归因"。env 值截断 32 字符。
+- **激活行加代码指纹** `fp=<sha1 前 8 位>`：`version=` 取自 package.json，改代码
+  忘了升版时「日志版本=代码版本」不成立（0.3.1 的污染段正是 version=0.3.0 却含
+  0.3.1 独有日志）。
+- **`nudgeSkipTools` 按名匹配的漂移信号**：跑满 `STATS_EVERY_TURNS`（50）回合仍
+  从未见到名单里的任何工具名，报一次 `CONTRACT DRIFT: nudgeSkipTools [...] never
+  observed`（宿主改名后这条白名单会静默失效）。
+
+### 测试
+- **rig 强制接管 `DSH_HOME`**：0.3.1 时代有一次跑批因 logFile 被拒而回落到
+  **真实** `$DSH_HOME/logs/turn-recovery.log`，把 1,442 行测试日志写进生产日志
+  （`claimed` 计数里 9 条是测试）。现在 rig 默认把 `DSH_HOME` 指到自己的临时目录，
+  少数验证回落行为的用例显式传 `__keepDshHome: true`。
+- `node test/guard.test.mjs` → **119 / 119 通过**。新增/改写 8 例：
+  S1 外部 2.2 MB 采集日志逐字节不变（首行刻意做成 `{sid,id,at}`）、
+  `injectInstruction:false` 不误报、相对路径落 home 不写 cwd、
+  自检成功留正向行、ISO 头外部日志不被认领、指纹与 `profile=?`、
+  清理通道降级仍可补写、判定通道失败时 NOT armed 行真的出现。
+
+### 已知未验证（如实记录）
+- **真机 `completed` 空回合样本仍为 0**：0.3.1 era（2026-11-20T13:49Z 起，102 行 /
+  11 次激活）里 `SCHEDULED=DELIVERED=claimed=0`，`turn/end` 只有 `aborted=1` +
+  `error=4`。所以「判定 → 投递 → 认领」的真机证据仍只有 2026-11-19 那 1 例（0.2.7）。
+- `layers.merge` 的可用性按代码推断（宿主 `dsh-system-prompt` 的
+  `section()` 落在 global layer）；真机上若读不到会自动回落 `assemble()` 并记
+  `source=assemble`，不会静默。
+- 0.3.x / 0.4.x 宿主不存在（npm 最新即 0.2.2-rc.5），跨主线仍是推断。
+- `nudgeSkipTools` 的 50 回合漂移信号未在真机触发过（需要 50 个回合）。
+
 ## [0.3.1] - 2026-11-20
 
 **三方评审（架构 / 安全 / 验收）缺陷修复版**。在 DSH **0.2.2-rc.5**（本地补丁版）上复核

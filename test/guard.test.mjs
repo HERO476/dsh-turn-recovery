@@ -30,6 +30,18 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let seq = 0;
 function makeRig(config = {}, registryAgents = []) {
   const id = ++seq;
+  // 0.3.2（评审 RR-2）：rig 默认接管 DSH_HOME，指到自己的临时目录。
+  // 0.3.1 时代有一次测试跑批因为 logFile 被判定"不在 DSH_HOME 内"而回落，
+  // 把 1,442 行测试日志写进了**真实**的 $DSH_HOME/logs/turn-recovery.log，
+  // 于是生产日志里 claimed 计数有 9 条其实是测试。这里从根上堵掉回落路径；
+  // 少数需要自己指定 DSH_HOME 来验证回落行为的用例传 __keepDshHome:true。
+  const prevDshHome = process.env.DSH_HOME;
+  const ownsDshHome = config.__keepDshHome !== true;
+  let home = '';
+  if (ownsDshHome) {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'etg-home-' + process.pid + '-' + id + '-'));
+    process.env.DSH_HOME = home;
+  }
   const logFile = path.join(os.tmpdir(), 'etg-test-' + process.pid + '-' + id + '.log');
   // 预算文件也隔离到 tmp：默认路径在 $DSH_HOME/state 下，测试写进去会污染真实环境，
   // 而且跨测试运行共用同一份记录会让「小时预算」用例变得不稳定。
@@ -112,10 +124,15 @@ function makeRig(config = {}, registryAgents = []) {
   const cleanup = () => {
     try { fs.rmSync(logFile, { force: true }); } catch {}
     try { fs.rmSync(stateDir, { recursive: true, force: true }); } catch {}
+    if (ownsDshHome) {
+      try { fs.rmSync(home, { recursive: true, force: true }); } catch {}
+      if (prevDshHome === undefined) delete process.env.DSH_HOME;
+      else process.env.DSH_HOME = prevDshHome;
+    }
   };
   return {
     ctx, sections, handlers, effects, sent, session, agent, fire, log, cleanup,
-    budgetFile, guardFile, stateDir,
+    budgetFile, guardFile, stateDir, home,
   };
 }
 
@@ -1279,7 +1296,7 @@ test('0.2.5：logFile 不像日志路径 → 回落默认并记 config issue', (
   fs.mkdirSync(home, { recursive: true });
   process.env.DSH_HOME = home;
   try {
-    const rig = makeRig({ logFile: path.join(home, 'notes.txt') });
+    const rig = makeRig({ __keepDshHome: true, logFile: path.join(home, 'notes.txt') });
     // 自定义路径被拒 → 实际写到 <DSH_HOME>/logs/turn-recovery.log；
     // rig.log() 读的仍是被拒的那个路径，所以这里直接读兜底文件。
     const fallback = path.join(home, 'logs', 'turn-recovery.log');
@@ -1781,15 +1798,33 @@ test('0.3.1（A-1）：正常装配时不误报 CONTRACT DRIFT', async () => {
   rig.cleanup();
 });
 
-test('0.3.1（A-2）：宿主订阅失败 → fail-closed，不 arm', async () => {
-  const rig = makeRig({ delayMs: 5, __onThrows: (event) => event === 'agent/created' });
+test('0.3.2（A-1）：清理通道订阅失败 → 降级但照样 arm（仍可补写）', async () => {
+  // agent 生命周期 / inbox discarded 是清理/撤销通道：agents 表另有 backfillAgents()，
+  // deliver() 另有 disposedSessions/agent.disposed 存活闸。0.3.1 把这类缺失当成
+  // "整插件停摆"（连收尾指令一起废掉），属把降级误升级成停摆。
+  // 用 inbox/discarded 制造降级：agent/created 一抛错就没有 agent 可注册，测不到投递。
+  const rig = makeRig({ delayMs: 5, __onThrows: (event) => event === 'agent/inbox/discarded' });
   await sleep(40);
-  assert.match(rig.log(), /guard NOT armed \(fail-closed: host contract missing/);
-  assert.doesNotMatch(rig.log(), /guard armed/);
-  rig.fire && rig.fire('turn/start', { turn: 26 });
+  assert.match(rig.log(), /degraded contract: agent\/inbox\/discarded dispatch subscription FAILED/);
+  assert.match(rig.log(), /guard armed \([^)]*degraded=agent\/inbox\/discarded dispatch/);
+  assert.doesNotMatch(rig.log(), /guard NOT armed/);
+  rig.fire('turn/start', { turn: 26 });
+  rig.fire('user/message', human());
+  rig.fire('assistant/message', { turn: 26, step: 1, message: assistant(ZW) });
   rig.fire('turn/end', { turn: 26, reason: { kind: 'completed' } });
+  await sleep(50);
+  assert.equal(rig.sent.length, 1, '降级后仍必须能补写');
+  rig.cleanup();
+});
+
+test('0.3.2（RR-1）：判定通道订阅失败 → NOT armed 那一行必须真的出现', async () => {
+  // 0.3.1 里 session/event 的 catch 紧跟 return，apply() 提前结束，
+  // 末尾的 tryArm() 永不执行 —— 行为 fail-closed 没错，但日志里那句承诺不可达。
+  const rig = makeRig({ delayMs: 5, __skipCreate: true, __onThrows: (event) => event === 'session/event' });
   await sleep(40);
-  assert.equal(rig.sent.length, 0, 'an unarmed guard must never deliver');
+  assert.match(rig.log(), /session\/event subscription FAILED/);
+  assert.match(rig.log(), /guard NOT armed \(fail-closed: host contract missing -> session\/event\)/);
+  assert.doesNotMatch(rig.log(), /guard armed/);
   rig.cleanup();
 });
 
@@ -1801,7 +1836,7 @@ test('0.3.1（S5）：logFile 含 ".." 穿越 → 回落默认路径', async () 
     // 注意：必须用字符串拼接构造路径 —— path.join(home,'..','x.log') 会先把 ".."
     // 规范化掉，正好把要测的东西抹掉。
     const evil = home + path.sep + '..' + path.sep + 'etg-evil.log';
-    const rig = makeRig({ delayMs: 5, __skipCreate: true, logFile: evil });
+    const rig = makeRig({ delayMs: 5, __skipCreate: true, __keepDshHome: true, logFile: evil });
     const fallback = path.join(home, 'logs', 'turn-recovery.log');
     assert.ok(fs.existsSync(fallback), 'falls back to DSH_HOME');
     const text = fs.readFileSync(fallback, 'utf8');
@@ -1824,7 +1859,7 @@ test('0.3.1（A-4）：logFile 指向别人的 .log → 不追加，回落默认
   const body = 'not our log format\nline two\n';
   fs.writeFileSync(foreign, body);
   try {
-    const rig = makeRig({ delayMs: 5, __skipCreate: true, logFile: foreign });
+    const rig = makeRig({ delayMs: 5, __skipCreate: true, __keepDshHome: true, logFile: foreign });
     const fallback = path.join(home, 'logs', 'turn-recovery.log');
     assert.equal(fs.readFileSync(foreign, 'utf8'), body, 'foreign log must stay byte-identical');
     assert.match(fs.readFileSync(fallback, 'utf8'), /log file NOT owned by turn-recovery/);
@@ -1842,6 +1877,108 @@ test('0.3.1（A-8）：默认指令的进程级生效在启动日志里说明', 
   assert.match(rig.log(), /closing instruction is process-wide \(also reaches subagents\) \[built-in default text\]/);
   assert.match(rig.log(), /profile=/);
   rig.cleanup();
+});
+
+test('0.3.2（S1 回归）：外部 budgetFile 首行像 guard-ids 记录时也绝不能压它', async () => {
+  // 0.3.1 把 guard-ids 的形状判据加进了 budget/guard 共用的 stateFileOwned()：
+  // 一个 2.2 MB、首行 {"sid","id","at"} 的外部采集日志被 compactBudget 整份重写，
+  // 26,000 条记录归零。0.3.2 按角色分开：budget 侧只认 OWN_MARK。
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'etg-collector-' + process.pid + '-'));
+  const collector = path.join(dir, 'collector.log');
+  const rows = [];
+  for (let i = 0; i < 20000; i += 1) {
+    rows.push(i === 0
+      ? JSON.stringify({ sid: 'sess-0', id: 'id-0', at: Date.now() })
+      : JSON.stringify({ event: 'tick', seq: i, note: 'external collector row padding padding padding' }));
+  }
+  const body = rows.join('\n') + '\n';
+  fs.writeFileSync(collector, body);
+  const size = fs.statSync(collector).size;
+  assert.ok(size > 1024 * 1024, 'fixture 必须超过 1 MiB，否则触发不到压缩路径');
+  try {
+    const rig = makeRig({ delayMs: 5, budgetFile: collector });
+    rig.fire('turn/start', { turn: 40 });
+    rig.fire('user/message', human());
+    rig.fire('assistant/message', { turn: 40, step: 1, message: assistant(ZW) });
+    rig.fire('turn/end', { turn: 40, reason: { kind: 'completed' } });
+    await sleep(60);
+    assert.equal(rig.sent.length, 1, '补写本身仍要工作（只是持久化降级）');
+    assert.equal(fs.statSync(collector).size, size, '外部文件必须逐字节不变');
+    assert.equal(fs.readFileSync(collector, 'utf8'), body);
+    assert.equal(fs.existsSync(collector + '.bak'), false, '不许备份别人的文件');
+    assert.match(rig.log(), /state file NOT owned by turn-recovery/);
+    assert.equal(fs.existsSync(path.join(dir, 'guard-ids.log')), false,
+      '不许在外部目录里凭空建 guard-ids.log');
+    rig.cleanup();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('0.3.2（S2）：injectInstruction:false 不得误报 CONTRACT DRIFT', async () => {
+  // 合法配置：只要补写、不要收尾指令。0.3.1 会在 400ms 后报「段落缺席」。
+  const rig = makeRig({ delayMs: 5, injectInstruction: false });
+  await sleep(520);
+  assert.match(rig.log(), /guard armed \(instruction=disabled/);
+  assert.doesNotMatch(rig.log(), /CONTRACT DRIFT: prompt section/);
+  rig.cleanup();
+});
+
+test('0.3.2（S3）：相对路径 logFile 落在 DSH_HOME 内，不写宿主 cwd', async () => {
+  const rig = makeRig({ delayMs: 5, __skipCreate: true, logFile: 'rel/dir/probe.log', allowExternalState: false });
+  const inHome = path.join(rig.home, 'rel', 'dir', 'probe.log');
+  assert.ok(fs.existsSync(inHome), '相对路径应按 DSH_HOME 解析');
+  assert.equal(fs.existsSync(path.join(process.cwd(), 'rel', 'dir', 'probe.log')), false,
+    '不得再落到宿主进程 cwd');
+  // budgetFile 由 rig 指到 tmp（在 strict 模式下会被拒，那是另一条用例的事），
+  // 这里只关心 logFile 的相对路径是否被正确解析。
+  assert.doesNotMatch(fs.readFileSync(inHome, 'utf8'), /"logFile" resolves outside DSH_HOME/,
+    '相对路径解析到 home 内，strict 模式不该拒绝它');
+  rig.cleanup();
+});
+
+test('0.3.2（RR-3）：自检成功时留一行正向日志（可证明它跑过）', async () => {
+  const rig = makeRig({ delayMs: 5, __skipCreate: true });
+  await sleep(520);
+  assert.match(rig.log(), /prompt section verify: ok \(source=assemble/);
+  rig.cleanup();
+});
+
+test('0.3.2（A3）：以 ISO 时间戳开头的外部日志也不会被认领', async () => {
+  const prev = process.env.DSH_HOME;
+  const home = path.join(os.tmpdir(), 'etg-home-' + process.pid + '-' + (++seq));
+  process.env.DSH_HOME = home;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'etg-isolog-' + process.pid + '-'));
+  const foreign = path.join(dir, 'other-tool.log');
+  const body = '[2026-01-01T00:00:00.000Z] OTHER TOOL starting\n[2026-01-01T00:00:01.000Z] more\n';
+  fs.writeFileSync(foreign, body);
+  try {
+    const rig = makeRig({ delayMs: 5, __skipCreate: true, __keepDshHome: true, logFile: foreign });
+    assert.equal(fs.readFileSync(foreign, 'utf8'), body, 'ISO 头的外部日志也必须原样不动');
+    assert.match(fs.readFileSync(path.join(home, 'logs', 'turn-recovery.log'), 'utf8'),
+      /log file NOT owned by turn-recovery/);
+    rig.cleanup();
+  } finally {
+    if (prev === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = prev;
+    fs.rmSync(dir, { recursive: true, force: true });
+    try { fs.rmSync(home, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('0.3.2（RR-8/A-6）：激活行带代码指纹，profile 不可用要明说', async () => {
+  const saved = ['DSH_PROFILE', 'DSH_PROFILE_NAME', 'DSH_ACTIVE_PROFILE']
+    .map((k) => [k, process.env[k]]);
+  for (const [k] of saved) delete process.env[k];
+  try {
+    const rig = makeRig({ delayMs: 5, __skipCreate: true });
+    const t = rig.log();
+    assert.match(t, /plugin activated: .* profile=\? fp=[0-9a-f]{8} /);
+    assert.match(t, /note: profile marker unavailable/);
+    rig.cleanup();
+  } finally {
+    for (const [k, v] of saved) if (v !== undefined) process.env[k] = v;
+  }
 });
 
 let failed = 0;
