@@ -43,6 +43,14 @@ function makeRig(config = {}, registryAgents = []) {
     process.env.DSH_HOME = home;
   }
   const logFile = path.join(os.tmpdir(), 'etg-test-' + process.pid + '-' + id + '.log');
+  // 0.3.3：硬保护 —— 如果 DSH_HOME 指向真实家目录，测试会（通过任何回落路径）
+  // 把行写进生产日志。历史事故就是这么发生的，宁可直接拒绝运行。
+  {
+    const realHome = path.resolve(path.join(os.homedir(), '.dsh'));
+    if (path.resolve(process.env.DSH_HOME || '') === realHome) {
+      throw new Error('test rig refuses to run with DSH_HOME pointing at the real ~/.dsh');
+    }
+  }
   // 预算文件也隔离到 tmp：默认路径在 $DSH_HOME/state 下，测试写进去会污染真实环境，
   // 而且跨测试运行共用同一份记录会让「小时预算」用例变得不稳定。
   // 0.2.3 起预算目录下还有 guard-ids.log，所以整个目录按 rig 隔离。
@@ -1978,6 +1986,54 @@ test('0.3.2（RR-8/A-6）：激活行带代码指纹，profile 不可用要明�
     rig.cleanup();
   } finally {
     for (const [k, v] of saved) if (v !== undefined) process.env[k] = v;
+  }
+});
+
+test('0.3.3：轮转时不删别人的 .1 备份（改为改名让位）', async () => {
+  // 0.3.2 及更早：rotateIfNeeded 无条件 unlink 旧备份。一旦本插件误认领过
+  // 一个外部（当时为空）的日志，这里就会把对方已有的 .1 删掉 —— 不可逆。
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'etg-rot-' + process.pid + '-'));
+  const logFile = path.join(dir, 'mine.log');
+  // 主文件 > 5 MiB，首行是本插件的（否则会被判外来并回落默认路径）
+  const head = '[' + new Date().toISOString() + '] plugin activated: pid=0 version=0.0.0\n';
+  const pad = 'x'.repeat(1024) + '\n';
+  fs.writeFileSync(logFile, head + pad.repeat(5 * 1024 + 64));
+  const foreignBackup = logFile + '.1';
+  const foreignBody = 'OTHER TOOL BACKUP — must survive\n';
+  fs.writeFileSync(foreignBackup, foreignBody);
+  try {
+    const rig = makeRig({ delayMs: 5, __skipCreate: true, logFile });
+    await sleep(30);
+    // 轮转后 .1 是**我们自己的**主文件备份；外部那份被改名成 .1.<ts> 保留下来。
+    const renamed = fs.readdirSync(dir).filter((f) => /^mine\.log\.1\.\d+$/.test(f));
+    assert.equal(renamed.length, 1, '外部备份应被改名让位，而不是删除');
+    assert.equal(fs.readFileSync(path.join(dir, renamed[0]), 'utf8'), foreignBody,
+      '别人的备份内容必须原样保留');
+    assert.match(fs.readFileSync(foreignBackup, 'utf8'), /plugin activated/,
+      '.1 现在应是我们自己的日志备份');
+    rig.cleanup();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('0.3.3：layers 不可用时回落 assemble 要留一行 note', async () => {
+  // rig 的 ctx 没有 layers → 每次都会回落；这条 note 让"回落"本身可观测。
+  const rig = makeRig({ delayMs: 5, __skipCreate: true });
+  await sleep(520);
+  assert.match(rig.log(), /note: layers unavailable -> verifying prompt section via assemble/);
+  assert.match(rig.log(), /prompt section verify: ok \(source=assemble/);
+  rig.cleanup();
+});
+
+test('0.3.3：rig 拒绝在真实 ~/.dsh 上运行（防生产日志污染）', () => {
+  const prev = process.env.DSH_HOME;
+  process.env.DSH_HOME = path.join(os.homedir(), '.dsh');
+  try {
+    assert.throws(() => makeRig({ delayMs: 5, __keepDshHome: true }), /refuses to run/);
+  } finally {
+    if (prev === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = prev;
   }
 });
 

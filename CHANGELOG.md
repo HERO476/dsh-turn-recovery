@@ -7,6 +7,40 @@
 > `@nlflora/dsh-empty-turn-guard`）冲突，自 0.2.0 起更名为 `dsh-turn-recovery`。0.1.x 及更早的条目保留旧名原文，
 > 其提到的 `plugin:empty-turn-guard`、`empty-turn-guard.log` 等标识在 0.2.0 起分别改为 `plugin:turn-recovery`、`turn-recovery.log`。
 
+## [0.3.3] - 2026-12-04
+
+**三方评审（架构 / 安全 / 验收）在 0.3.2 上的残余项收口版**。这一轮没有复现出的
+功能缺陷，改动全部集中在"把低危残余堵掉 + 把证据分级写清"。单测 119 → **122 例**。
+
+### 加固
+- **轮转不再删别人的 `.1` 备份**：`rotateIfNeeded()` 以前无条件 `unlink` 旧备份。
+  一旦本插件曾误认领一个外部（当时为空的）日志，那一步会删掉对方已有的备份 ——
+  不可逆。现在先判归属：不是我们的就改名成 `.1.<ts>` 让位，内容原样保留。
+- **硬链接也纳入复检**：0.3.2 的 60s 复检只判 `isSymbolicLink()`。NTFS 硬链接的
+  `lstat` 仍报"普通文件"，但 `nlink > 1` 能识别；现在两者都回落默认路径并留痕。
+- **`layers` 回落可观测**：自检从 `layers` 回落到 `assemble()` 时打
+  `note: layers unavailable -> verifying prompt section via assemble() (this runs
+  third-party assemble hooks)`。0.3.2 只在成功时记 `source=assemble`，
+  一旦某个 hook 抛错就只剩 `verify failed`，分不清"回落"与"真缺席"。
+- **测试硬保护**：rig 在 `DSH_HOME` 指向真实 `~/.dsh` 时直接抛错，拒绝运行。
+  0.3.1 时代的生产日志污染（1,442 行）就是回落路径造成的，这条把它焊死。
+
+### 文档
+- README 新增「验证状态」三档：**真机已证 / 代码正确但真机未触发 / 尚未验证**，
+  把「投递链」和「`completed` 空回合的真实处理」明确标为未证，不再混在"已修复"里。
+
+### 测试
+`node test/guard.test.mjs` → **122 / 122 通过**。新增 3 例：
+轮转时外部 `.1` 改名让位且内容不变（构造 5 MiB+ 主文件）、
+`layers` 缺失时回落 assemble 并留 note、rig 拒绝在真实 `~/.dsh` 上运行。
+
+### 已知未验证（承接 0.3.2，未改善）
+- **投递链 `scheduled → delivered → claimed` 真机仍零成功**（0.3.2 era 43 次激活、
+  62 个回合、0 空回合、0 投递）
+- `completed` 空回合的真实处理路径没有被真机走过（9 天内一次都没出现）
+- headless profile 零运行证据；`profile=?` 使 desktop/headless 仍不可区分
+- 0.3.x / 0.4.x 宿主不存在（npm 最新即 0.2.2-rc.5）
+
 ## [0.3.2] - 2026-11-25
 
 **0.3.1 的缺陷修复版（含一处数据破坏回归）**。三方评审（架构 / 安全 / 验收）在

@@ -171,6 +171,41 @@
 - **升级宿主前请先看门槛**：`<0.4.0-0` 的上界（0.2.6 起从 `<0.3.0-0` 放宽）意味着宿主升到 0.4.0（含 `0.4.0-alpha*` / `0.4.0-beta*`）时本插件会**静默不加载**（`dsh-app-boot` 只往 stderr 写一行 `skipping profile bundle`）。0.2.5 的上界是 `<0.3.0-0`，所以 DSH 一升到 0.3.x 就会这样消失。请先看日志首行 `plugin activated: ... version=...` 与紧随其后的 `host api: ...` 自检行：没有它们就是没加载或没接上。跨 0.4 需要重新适配后再改上界。
 - `inject = ['systemPrompt']` 是 cordis 的**硬依赖**，不做「可选依赖」改造：本版本 `@deepseek-ai/cordis` 的 `Inject.resolve` 只接受「数组」或「name → config 映射」，没有 `required`/`optional` 语义；写成 `{ optional: [...] }` 会被当成「等一个叫 optional 的服务」，插件将永不激活。
 
+## 验证状态
+
+不要把所有"已修复"当成同一回事。下面按**证据强度**分三档（数据取自 2026-12-04，
+宿主 0.2.2-rc.5，插件 0.3.2 era：日志 390 行 / 43 次激活 / 62 个回合）。
+
+### ① 真机已证
+| 项 | 证据 |
+|---|---|
+| 收尾指令进 prompt | 本机 system prompt 逐字含该段；`prompt section verify: ok` **43/43** |
+| 自检走零副作用路径 | `source=layers` **43/43**，`source=assemble` **0** —— 从未回落，未触发第三方 assemble hook |
+| 版本可判别 | `fp=` 43 次全为 `8ea17798`（与 `lib/index.js` 的 sha1 前 8 位一致） |
+| 判定链确实在跑 | `stats: turns` 合计 **62**，`emptyCompleted=0` |
+| 事件订阅与过滤 | `skip scope` 58 次（28 后台命名空间 + 30 子代理）、`inbox discarded` 8 次 |
+| 判定形状无漂移 | `CONTRACT DRIFT` 0、`SUSPICIOUS` 0、`verify failed` 0 |
+
+### ② 代码正确、但真机从未触发
+这些项只有代码 + fixture 级证明，触发它们需要非默认配置或异常条件，当前 profile 全是默认值：
+
+`degraded=`（清理通道降级）、`guard NOT armed (fail-closed: host contract missing …)`、
+`state file NOT owned`、`guard ids persistence skipped`、`injectInstruction:false` 场景。
+
+要真机验证它们，得显式造场景（改配置 / 注入订阅失败），单跑一遍测试拿不到。
+
+### ③ 尚未验证
+| 项 | 现状 |
+|---|---|
+| **投递链 `scheduled → delivered → claimed`** | **真机零成功**。历史上唯一一次认领是 2026-11-19（0.2.7）。这是本插件最需要补的证据 |
+| `completed` 空回合的**真实处理** | 9 天 62 个回合里一次空回合都没出现，主路径没被真机走过 |
+| headless profile | 零运行证据；`profile=?` 也无法归因（Electron 主进程不导出 `DSH_PROFILE*`） |
+| 宿主 0.3.x / 0.4.x | 不存在可安装版本，`engines` 上界的跨主线风险纯属推断 |
+
+取证方法（拿到一条即可把 ③ 的第一项升级为 ①）：在一次**真实使用**中等着出现空回合，
+或临时把 `minVisibleChars` 调到很大（例如 9999）让正常回答被判空，然后抓完整三段日志
+`nudge SCHEDULED` → `nudge DELIVERED` → `guard message claimed turn=<数字>`。
+
 ## 已知限制
 
 - **0.3.2：`profile=` 在桌面端不可用**。`DSH_PROFILE` / `DSH_PROFILE_NAME` / `DSH_ACTIVE_PROFILE` 只出现在工具子进程里，Electron 主进程一个都没有（0.3.1 实测 11/11 次激活全是 `profile=-`，且只有测试日志因为继承了 shell 环境才显示 `desktop` —— 那一段本身就是测试污染的来源）。现在显式写 `profile=?` 并附一行 `note: profile marker unavailable`。要区分 desktop / headless，看 `dshHome` 与进程命令行，或给宿主进程单独注入环境变量。
