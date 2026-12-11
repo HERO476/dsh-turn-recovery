@@ -173,38 +173,47 @@
 
 ## 验证状态
 
-不要把所有"已修复"当成同一回事。下面按**证据强度**分三档（数据取自 2026-12-04，
-宿主 0.2.2-rc.5，插件 0.3.2 era：日志 390 行 / 43 次激活 / 62 个回合）。
+不要把所有"已修复"当成同一回事。下面按**证据强度**分三档。数据取自 2026-12-11，
+宿主 0.2.2-rc.5、插件 0.3.3 era（日志 4145 行）。
 
 ### ① 真机已证
 | 项 | 证据 |
 |---|---|
-| 收尾指令进 prompt | 本机 system prompt 逐字含该段；`prompt section verify: ok` **43/43** |
-| 自检走零副作用路径 | `source=layers` **43/43**，`source=assemble` **0** —— 从未回落，未触发第三方 assemble hook |
-| 版本可判别 | `fp=` 43 次全为 `8ea17798`（与 `lib/index.js` 的 sha1 前 8 位一致） |
-| 判定链确实在跑 | `stats: turns` 合计 **62**，`emptyCompleted=0` |
-| 事件订阅与过滤 | `skip scope` 58 次（28 后台命名空间 + 30 子代理）、`inbox discarded` 8 次 |
-| 判定形状无漂移 | `CONTRACT DRIFT` 0、`SUSPICIOUS` 0、`verify failed` 0 |
+| **投递链 `scheduled → delivered → claimed`** | **13 次完整**（12-07 → 12-10），全部真实会话 UUID、`delay=900ms` 生产值、`turn=<数字>` 可解析、零 LATE。用 `scripts/capture-nudge-chain.mjs` 可复现聚合 |
+| 收尾指令进 prompt | 本机 system prompt 逐字含该段；`prompt section verify: ok` 每次激活都出现 |
+| 自检走零副作用路径 | `source=layers`（`source=assemble` 为 0）—— 从未回落，未触发第三方 assemble hook |
+| 版本可判别 | `fp=` 每次激活都稳定，与 `lib/index.js` 的 sha1 前 8 位一致 |
+| 判定链确实在跑 | `stats: turns` 持续累计，`CONTRACT DRIFT` / `SUSPICIOUS` 均为 0 |
+| 事件订阅与过滤 | `skip scope`（后台命名空间 + 子代理）、`inbox discarded` 都按预期出现 |
+| 补写不连环 | `stop chaining` 在补写回合仍空时正确阻止下一轮 |
 
 ### ② 代码正确、但真机从未触发
-这些项只有代码 + fixture 级证明，触发它们需要非默认配置或异常条件，当前 profile 全是默认值：
+触发它们需要非默认配置或异常条件，当前 profile 全是默认值：
 
 `degraded=`（清理通道降级）、`guard NOT armed (fail-closed: host contract missing …)`、
-`state file NOT owned`、`guard ids persistence skipped`、`injectInstruction:false` 场景。
+`state file NOT owned`、`guard ids persistence skipped`、`injectInstruction:false` 场景、
+`log rotate: foreign backup preserved`（0.3.3 新增）、
+`became a symlink` / `became a hard link`（0.3.3 新增）、
+`note: layers unavailable`（0.3.3 新增）。
 
-要真机验证它们，得显式造场景（改配置 / 注入订阅失败），单跑一遍测试拿不到。
+要真机验证它们，得显式造场景（改配置 / 注入订阅失败 / 构造符号链接）。
 
 ### ③ 尚未验证
 | 项 | 现状 |
 |---|---|
-| **投递链 `scheduled → delivered → claimed`** | **真机零成功**。历史上唯一一次认领是 2026-11-19（0.2.7）。这是本插件最需要补的证据 |
-| `completed` 空回合的**真实处理** | 9 天 62 个回合里一次空回合都没出现，主路径没被真机走过 |
 | headless profile | 零运行证据；`profile=?` 也无法归因（Electron 主进程不导出 `DSH_PROFILE*`） |
 | 宿主 0.3.x / 0.4.x | 不存在可安装版本，`engines` 上界的跨主线风险纯属推断 |
+| 网页端 UI 渲染差异 | 只验过进程同一性（桌面窗口与网页端共用同一宿主实例），没验补写消息在两种界面上的显示形态 |
 
-取证方法（拿到一条即可把 ③ 的第一项升级为 ①）：在一次**真实使用**中等着出现空回合，
-或临时把 `minVisibleChars` 调到很大（例如 9999）让正常回答被判空，然后抓完整三段日志
-`nudge SCHEDULED` → `nudge DELIVERED` → `guard message claimed turn=<数字>`。
+### 关于 `minVisibleChars`：一次真实事故的教训
+2026-12-04 为取证把阈值临时设成 **9999**（意图让正常回答被判空以触发补写），
+忘记恢复，**一直生效 7 天**：16 个真实回合（`visibleChars` 687–1715）被判空、
+13 次虚假补写、界面上出现 13 条「请把上一回合的结论补出来」。
+
+0.3.4 为此加了两道防线：配置期 `minVisibleChars > 100` 打 `config issue`；
+运行期满 5 回合且过半判空打 `SUSPICIOUS`。**行为都不变，只把沉默变成告警。**
+
+如果你的回答大量被判空，先看这两行日志，再查这个值。
 
 ## 已知限制
 

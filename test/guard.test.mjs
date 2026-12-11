@@ -2037,6 +2037,56 @@ test('0.3.3：rig 拒绝在真实 ~/.dsh 上运行（防生产日志污染）', 
   }
 });
 
+test('0.3.4：minVisibleChars 过大时配置期必须告警（7 天静默事故的回归）', () => {
+  // 2026-12-04 P3 取证把阈值临时设成 9999，忘记恢复，一直生效 7 天：
+  // 16 个真实回合（visibleChars 687–1715）被判空、13 次虚假补写、
+  // 用户在界面上看到 13 条「请把上一回合的结论补出来」。插件当时一声不响。
+  const rig = makeRig({ delayMs: 5, __skipCreate: true, minVisibleChars: 9999 });
+  assert.match(rig.log(), /"minVisibleChars" is 9999, far above a normal answer length/);
+  assert.match(rig.log(), /most turns will be judged empty/);
+  rig.cleanup();
+});
+
+test('0.3.4：达到上限边界（100）不告警，101 才告警', () => {
+  const atLimit = makeRig({ delayMs: 5, __skipCreate: true, minVisibleChars: 100 });
+  assert.doesNotMatch(atLimit.log(), /far above a normal answer length/);
+  atLimit.cleanup();
+
+  const over = makeRig({ delayMs: 5, __skipCreate: true, minVisibleChars: 101 });
+  assert.match(over.log(), /"minVisibleChars" is 101, far above a normal answer length/);
+  over.cleanup();
+});
+
+test('0.3.4：空回合率过半时运行期响一次（即使阈值在合理范围）', async () => {
+  // 阈值 20 是"合理"的（不触发配置告警），但如果连续多个回合的正文都短于 20，
+  // 说明判定已经和现实脱节 —— 必须让人看见，而不是安静地每回合补写。
+  const rig = makeRig({ delayMs: 5, minVisibleChars: 20, maxNudgesPerHour: 0 });
+  for (let i = 1; i <= 6; i += 1) {
+    rig.fire('turn/start', { turn: i });
+    rig.fire('user/message', human());
+    rig.fire('assistant/message', { turn: i, step: 1, message: assistant('短') });
+    rig.fire('turn/end', { turn: i, reason: { kind: 'completed' } });
+  }
+  await sleep(30);
+  // 门槛是 EMPTY_RATE_MIN_SAMPLES=5，所以第 5 个回合就会响（不必等到第 6 个）。
+  assert.match(rig.log(), /SUSPICIOUS: 5 of 5 completed turns judged empty \(>=50%\)/);
+  assert.match(rig.log(), /minVisibleChars=20 is probably too high/);
+  rig.cleanup();
+});
+
+test('0.3.4：正常回合不触发空回合率告警', async () => {
+  const rig = makeRig({ delayMs: 5 });
+  for (let i = 1; i <= 6; i += 1) {
+    rig.fire('turn/start', { turn: i });
+    rig.fire('user/message', human());
+    rig.fire('assistant/message', { turn: i, step: 1, message: assistant('这是一段正常长度的回答正文') });
+    rig.fire('turn/end', { turn: i, reason: { kind: 'completed' } });
+  }
+  await sleep(30);
+  assert.doesNotMatch(rig.log(), /completed turns judged empty/);
+  rig.cleanup();
+});
+
 let failed = 0;
 for (const c of cases) {
   try {
