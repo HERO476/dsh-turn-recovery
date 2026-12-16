@@ -81,6 +81,11 @@ function makeRig(config = {}, registryAgents = []) {
       assemble: (input) => (typeof config.__assemble === 'function'
         ? config.__assemble(input, sections)
         : { sections: sections.map((s) => ({ ...s })) }),
+      // 0.3.5：真实宿主 0.3.0+ 的 systemPrompt 上挂着 layers（dsh-scope 的 ScopedLayers），
+      // 段落自检优先读它。rig 默认**不给**（→ 走 assemble 回落的既有路径），
+      // 传 __layers 才能覆盖到「layers 有值」这条分支：0.3.4 及更早的单测
+      // 一次都没走过它，于是宿主 0.3.0 换了值形状这件事在 126 例全绿里完全隐形。
+      ...(config.__layers === undefined ? {} : { layers: config.__layers }),
     },
     on: (event, fn) => {
       if (typeof config.__onThrows === 'function' && config.__onThrows(event)) {
@@ -1200,14 +1205,23 @@ test('0.2.5：宿主只发 { message } 的丢弃事件也能撤掉在途补写�
   rig.cleanup();
 });
 
-test('0.2.5：丢弃事件只认自己的 id（陌生 id 只留一行，不动任何状态）', async () => {
+test('0.3.6：丢弃事件只认自己的 id —— 普通消息（rc.3 编辑/替换队列）完全静默，不动任何状态', async () => {
   const rig = makeRig({ delayMs: 5 });
   rig.fire('turn/start', { turn: 92 });
   rig.fire('assistant/message', { turn: 92, step: 1, message: assistant(ZW) });
   rig.fire('turn/end', { turn: 92, reason: { kind: 'completed' } });
   await sleep(40);
-  rig.handlers.get('agent/inbox/discarded')({ message: { id: 'someone-else' } });
-  assert.match(rig.log(), /is not an in-flight nudge -> ignored/);
+  // rc.3 桌面端/网页端：用户编辑或替换普通排队消息时，宿主对 source.kind='user' 的
+  // 旧消息也发 agent/inbox/discarded。它不是补写，不该在插件日志里逐条留痕。
+  rig.handlers.get('agent/inbox/discarded')({ message: { id: 'someone-else', source: { kind: 'user' } } });
+  assert.doesNotMatch(rig.log(), /inbox discarded/);
+  assert.doesNotMatch(rig.log(), /is not an in-flight nudge/);
+  assert.doesNotMatch(rig.log(), /DISCARDED by host/);
+  // 同来源但没登记在途的补写消息仍要留一行，方便发现状态丢失。
+  rig.handlers.get('agent/inbox/discarded')({
+    message: { id: 'some-plugin-id', source: { kind: 'plugin:turn-recovery' } },
+  });
+  assert.match(rig.log(), /inbox discarded: turn-recovery-kind message some-plu is not tracked as in-flight -> ignored/);
   assert.doesNotMatch(rig.log(), /DISCARDED by host/);
   rig.cleanup();
 });
@@ -2026,6 +2040,60 @@ test('0.3.3：layers 不可用时回落 assemble 要留一行 note', async () =>
   rig.cleanup();
 });
 
+/** 宿主 0.3.x 的 layers 读法：merge(scope, pick) → Map<name, Array<{ definition }>>。 */
+const fakeLayers = (sections) => ({
+  merge: (_scope, pick) => pick({ sections }),
+  chainLayers: () => [],
+});
+
+test('0.3.5（宿主 0.3.0-rc.1）：layers 的值是注册数组时不得误报 CONTRACT DRIFT', async () => {
+  // 真机事故（2026-12-13）：宿主 0.3.0-rc.1 把 `layer.sections` 从
+  // Map<name, {name,order,text}> 改成 Map<name, Array<{definition}>>，插件读 hit.text
+  // 恒得 undefined → 每次启动都写「段落缺席、收尾指令到不了模型」，而段落其实在
+  // prompt 里。桌面端与 dsh web 各复现一次。
+  const sections = new Map([['turn-recovery', [
+    { definition: { name: 'turn-recovery', order: 960, text: '每条回合都要留下正文' } },
+  ]]]);
+  const rig = makeRig({ delayMs: 5, __skipCreate: true, __layers: fakeLayers(sections) });
+  await sleep(520);
+  assert.match(rig.log(), /prompt section verify: ok \(source=layers/);
+  assert.doesNotMatch(rig.log(), /CONTRACT DRIFT: prompt section/);
+  rig.cleanup();
+});
+
+test('0.3.5：layers 仍是 0.2.x 的 {name,order,text} 形状时照样判 ok', async () => {
+  const sections = new Map([['turn-recovery', { name: 'turn-recovery', order: 960, text: 'x' }]]);
+  const rig = makeRig({ delayMs: 5, __skipCreate: true, __layers: fakeLayers(sections) });
+  await sleep(520);
+  assert.match(rig.log(), /prompt section verify: ok \(source=layers/);
+  assert.doesNotMatch(rig.log(), /prompt section verify failed/);
+  rig.cleanup();
+});
+
+test('0.3.5：全局层查不到段落（可能挂在 scope 上）→ 交回 assemble，不直接判缺席', async () => {
+  // merge(undefined) 只覆盖全局层。查不到就断言「缺席」会把 scope 注册误判成缺失，
+  // 于是又变成一条假 CONTRACT DRIFT。这里必须回落到 assemble 由它按作用域装配。
+  const rig = makeRig({ delayMs: 5, __skipCreate: true, __layers: fakeLayers(new Map()) });
+  await sleep(520);
+  assert.match(rig.log(), /note: section not in the global layer -> verifying prompt section via assemble/);
+  assert.match(rig.log(), /prompt section verify: ok \(source=assemble/);
+  assert.doesNotMatch(rig.log(), /CONTRACT DRIFT: prompt section/);
+  rig.cleanup();
+});
+
+test('0.3.5：宿主 0.3.0 新增的 forked 收尾不再被当成未知词表', async () => {
+  // TurnEndReasonMap 0.3.0 多了 forked。它不在 nudgeKinds 里，所以照样不补写，
+  // 但也不该打 CONTRACT DRIFT —— 那是新版宿主的正常词表，不是漂移。
+  const rig = makeRig({ delayMs: 5 });
+  rig.fire('turn/start', { turn: 31 });
+  rig.fire('user/message', human());
+  rig.fire('turn/end', { turn: 31, reason: { kind: 'forked' } });
+  await sleep(30);
+  assert.doesNotMatch(rig.log(), /unknown turn\/end reason\.kind="forked"/);
+  assert.equal(rig.sent.length, 0, 'forked 回合不该被补写');
+  rig.cleanup();
+});
+
 test('0.3.3：rig 拒绝在真实 ~/.dsh 上运行（防生产日志污染）', () => {
   const prev = process.env.DSH_HOME;
   process.env.DSH_HOME = path.join(os.homedir(), '.dsh');
@@ -2084,6 +2152,157 @@ test('0.3.4：正常回合不触发空回合率告警', async () => {
   }
   await sleep(30);
   assert.doesNotMatch(rig.log(), /completed turns judged empty/);
+  rig.cleanup();
+});
+
+// ---- 0.3.6：宿主 0.3.0-rc.3 上实测发现的四项缺陷 ----
+
+test('0.3.6：认领日志用 agent/inbox/claimed 的宿主轮次（触发轮次 turn=1 不能冒充认领轮次 turn=2）', async () => {
+  const rig = makeRig({ delayMs: 5 });
+  assert.equal(typeof rig.handlers.get('agent/inbox/claimed'), 'function', '应订阅宿主认领通知');
+  rig.fire('turn/start', { turn: 1 });
+  rig.fire('user/message', human());
+  rig.fire('assistant/message', { turn: 1, step: 1, message: assistant(ZW) });
+  rig.fire('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  await sleep(40);
+  assert.equal(rig.sent.length, 1);
+  const msg = rig.sent[0].message;
+  // rc.3 顺序：inbox.claim() 先发 agent/inbox/claimed { message, turn }，随后才
+  // session.append('user/message', message)（载荷没有 turn）。
+  rig.handlers.get('agent/inbox/claimed')({ message: msg, turn: 2 });
+  rig.fire('turn/start', { turn: 2 });
+  rig.fire('user/message', guardClaim(msg.id));
+  await sleep(20);
+  assert.match(rig.log(), /guard message claimed turn=2 matched=true/);
+  assert.doesNotMatch(rig.log(), /guard message claimed turn=1 /);
+  rig.cleanup();
+});
+
+test('0.3.6：user/message 早于 turn/start 到达时也用认领通知的轮次；非本插件来源的认领通知不进表', async () => {
+  const rig = makeRig({ delayMs: 5 });
+  rig.fire('turn/start', { turn: 7 });
+  rig.fire('user/message', human());
+  rig.fire('assistant/message', { turn: 7, step: 1, message: assistant(ZW) });
+  rig.fire('turn/end', { turn: 7, reason: { kind: 'completed' } });
+  await sleep(40);
+  const msg = rig.sent[0].message;
+  const claimed = rig.handlers.get('agent/inbox/claimed');
+  // 普通用户消息即便带着 turn，也不该被记成补写轮次（这里 id 故意用补写的 id，
+  // 但 source 不是插件）：若误记会把下面的真实轮次覆盖掉。
+  claimed({ message: { id: msg.id, source: { kind: 'user' } }, turn: 999 });
+  claimed({ message: rig.agent.inbox, turn: 5 }); // 畸形载荷不得抛
+  claimed({ message: msg, turn: 8 });
+  // 故意不补 turn/start：此时 s.turn 仍是 7，只有认领通知知道新回合是 8。
+  rig.fire('user/message', guardClaim(msg.id));
+  await sleep(20);
+  assert.match(rig.log(), /guard message claimed turn=8 matched=true/);
+  assert.doesNotMatch(rig.log(), /turn=999|turn=7 matched=true/);
+  rig.cleanup();
+});
+
+test('0.3.6：宿主不发认领通知时退回当前回合（turn/start 已更新），不退回触发回合', async () => {
+  const rig = makeRig({ delayMs: 5 });
+  rig.fire('turn/start', { turn: 10 });
+  rig.fire('user/message', human());
+  rig.fire('assistant/message', { turn: 10, step: 1, message: assistant(ZW) });
+  rig.fire('turn/end', { turn: 10, reason: { kind: 'completed' } });
+  await sleep(40);
+  const msg = rig.sent[0].message;
+  rig.fire('turn/start', { turn: 11 });
+  rig.fire('user/message', guardClaim(msg.id));
+  await sleep(20);
+  assert.match(rig.log(), /guard message claimed turn=11 matched=true/);
+  assert.doesNotMatch(rig.log(), /guard message claimed turn=10 /);
+  rig.cleanup();
+});
+
+test('0.3.6：layers 里有 complete:true 段落时不得凭 layers 报 ok，必须回落 assemble 并由它报缺席', async () => {
+  // 桌面端/网页端 rc.3 实跑 + 探针：layers 仍保留 turn-recovery 的注册壳，
+  // 但 assemble() 只返回 completeSection。旧版在 layers 快路径就报 ok，从不调用 assemble。
+  const sections = new Map([
+    ['turn-recovery', [{ definition: { name: 'turn-recovery', order: 960, text: '每条回合都要留下正文' } }]],
+    ['persona', [{ definition: { name: 'persona', order: 1, text: 'only me', complete: true } }]],
+  ]);
+  let assembleCalls = 0;
+  const rig = makeRig({
+    delayMs: 5,
+    __skipCreate: true,
+    __layers: fakeLayers(sections),
+    __assemble: () => {
+      assembleCalls += 1;
+      return { sections: [{ name: 'persona', order: 1, text: 'only me', complete: true }] };
+    },
+  });
+  await sleep(520);
+  assert.equal(assembleCalls, 1, 'complete:true 生效时必须调用 assemble 看真实装配结果');
+  assert.match(rig.log(), /note: a complete prompt section is active .*verifying prompt section via assemble/);
+  assert.doesNotMatch(rig.log(), /prompt section verify: ok/);
+  assert.match(rig.log(), /CONTRACT DRIFT: prompt section "turn-recovery" is absent/);
+  rig.cleanup();
+});
+
+test('0.3.6：complete:true 段落存在但装配结果里仍有本段正文 → 由 assemble 报 ok (source=assemble)', async () => {
+  const sections = new Map([
+    ['turn-recovery', [{ definition: { name: 'turn-recovery', order: 960, text: '每条回合都要留下正文' } }]],
+    ['persona', [{ definition: { name: 'persona', order: 1, text: 'only me', complete: true } }]],
+  ]);
+  const rig = makeRig({
+    delayMs: 5,
+    __skipCreate: true,
+    __layers: fakeLayers(sections),
+    __assemble: () => ({ sections: [{ name: 'turn-recovery', order: 960, text: '每条回合都要留下正文' }] }),
+  });
+  await sleep(520);
+  assert.match(rig.log(), /prompt section verify: ok \(source=assemble, name=turn-recovery\)/);
+  assert.doesNotMatch(rig.log(), /source=layers/);
+  rig.cleanup();
+});
+
+test('0.3.6：同层同名多次注册时以最后一条为准（前一条有字、后一条空 → 不得报 ok）', async () => {
+  const sections = new Map([['turn-recovery', [
+    { definition: { name: 'turn-recovery', order: 960, text: '先注册、已被覆盖的旧正文' } },
+    { definition: { name: 'turn-recovery', order: 960, text: '   ' } },
+  ]]]);
+  const rig = makeRig({ delayMs: 5, __skipCreate: true, __layers: fakeLayers(sections) });
+  await sleep(520);
+  assert.doesNotMatch(rig.log(), /prompt section verify: ok/);
+  assert.match(rig.log(), /CONTRACT DRIFT: prompt section "turn-recovery" is absent/);
+  rig.cleanup();
+});
+
+test('0.3.6：同层同名多次注册时前一条为空、后一条有正文 → 判 ok（不被旧空壳误伤）', async () => {
+  const sections = new Map([['turn-recovery', [
+    { definition: { name: 'turn-recovery', order: 960, text: '' } },
+    { definition: { name: 'turn-recovery', order: 960, text: '生效的正文' } },
+  ]]]);
+  const rig = makeRig({ delayMs: 5, __skipCreate: true, __layers: fakeLayers(sections) });
+  await sleep(520);
+  assert.match(rig.log(), /prompt section verify: ok \(source=layers, name=turn-recovery\)/);
+  assert.doesNotMatch(rig.log(), /CONTRACT DRIFT: prompt section/);
+  rig.cleanup();
+});
+
+test('0.3.6：回落 assemble 时 retire:true 的退场段落不算收尾指令仍在生效', async () => {
+  const rig = makeRig({
+    delayMs: 5,
+    __skipCreate: true,
+    __assemble: () => ({ sections: [{ name: 'turn-recovery', order: 960, text: '旧正文的退场通知', retire: true }] }),
+  });
+  await sleep(520);
+  assert.doesNotMatch(rig.log(), /prompt section verify: ok/);
+  assert.match(rig.log(), /CONTRACT DRIFT: prompt section "turn-recovery" is absent/);
+  rig.cleanup();
+});
+
+test('0.3.6：回落 assemble 时正文只有空白也不算生效', async () => {
+  const rig = makeRig({
+    delayMs: 5,
+    __skipCreate: true,
+    __assemble: () => ({ sections: [{ name: 'turn-recovery', order: 960, text: ' \n\t ' }] }),
+  });
+  await sleep(520);
+  assert.doesNotMatch(rig.log(), /prompt section verify: ok/);
+  assert.match(rig.log(), /CONTRACT DRIFT: prompt section "turn-recovery" is absent/);
   rig.cleanup();
 });
 

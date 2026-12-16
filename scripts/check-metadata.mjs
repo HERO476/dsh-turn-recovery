@@ -103,22 +103,42 @@ try {
   const installed = process.env.DSH_PLUGIN_INSTALL_DIR
     || path.join(os.homedir(), '.dsh', 'plugins', pkg.name);
   if (fs.existsSync(installed)) {
-    const sha = (file) => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-    let compared = 0;
-    for (const rel of COMPARED) {
-      const a = path.join(root, rel);
-      const b = path.join(installed, rel);
-      if (!fs.existsSync(a) || !fs.existsSync(b)) {
-        fail('已加载副本缺文件：' + path.join(pkg.name, rel) + '（' + installed + '）');
-        continue;
+    // 0.3.6：先判断两边是不是同一个目录。在已加载副本（~/.dsh/plugins/<name>）里
+    // 直接运行本脚本时，root 与 installed 默认是同一路径 —— 旧版仍然逐文件哈希比对，
+    // 必然"全一致"，把「没比过」说成了「已核对」。Windows 下还要按大小写不敏感比较，
+    // 并解开 junction / 符号链接（realpath）再比。
+    const realOrResolve = (p) => {
+      try { return fs.realpathSync.native(p); } catch { /* 继续尝试 */ }
+      try { return fs.realpathSync(p); } catch { return path.resolve(p); }
+    };
+    const normDir = (p) => (process.platform === 'win32' ? realOrResolve(p).toLowerCase() : realOrResolve(p));
+    if (normDir(root) === normDir(installed)) {
+      const message = '当前目录就是已加载副本本身（' + realOrResolve(root) + '），不能自己跟自己比；'
+        + '请在工作副本里跑 npm run check，或把 DSH_PLUGIN_INSTALL_DIR 指向另一份副本';
+      if (process.env.npm_lifecycle_event === 'prepublishOnly') {
+        // 发布门禁：从安装目录发布等于绕过了源码↔副本比对，必须拦下。
+        fail('无法在已加载副本目录里执行发布前一致性校验：' + message);
+      } else {
+        console.log('一致性检查：跳过（' + message + '）。');
       }
-      compared += 1;
-      if (sha(a) !== sha(b)) {
-        fail('源码与已加载副本内容不一致：' + rel + '（' + installed + '）—— 先同步再发布');
+    } else {
+      const sha = (file) => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+      let compared = 0;
+      for (const rel of COMPARED) {
+        const a = path.join(root, rel);
+        const b = path.join(installed, rel);
+        if (!fs.existsSync(a) || !fs.existsSync(b)) {
+          fail('已加载副本缺文件：' + path.join(pkg.name, rel) + '（' + installed + '）');
+          continue;
+        }
+        compared += 1;
+        if (sha(a) !== sha(b)) {
+          fail('源码与已加载副本内容不一致：' + rel + '（' + installed + '）—— 先同步再发布');
+        }
       }
-    }
-    if (compared > 0 && errors.length === 0) {
-      console.log('一致性检查：源码与已加载副本 ' + compared + ' 个文件哈希一致（' + installed + '）。');
+      if (compared > 0 && errors.length === 0) {
+        console.log('一致性检查：工作副本与已加载副本 ' + compared + ' 个文件哈希一致（' + installed + '）。');
+      }
     }
   } else {
     console.log('一致性检查：跳过（未找到已加载副本 ' + installed + '）。');

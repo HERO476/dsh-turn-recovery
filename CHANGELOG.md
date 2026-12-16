@@ -7,6 +7,126 @@
 > `@nlflora/dsh-empty-turn-guard`）冲突，自 0.2.0 起更名为 `dsh-turn-recovery`。0.1.x 及更早的条目保留旧名原文，
 > 其提到的 `plugin:empty-turn-guard`、`empty-turn-guard.log` 等标识在 0.2.0 起分别改为 `plugin:turn-recovery`、`turn-recovery.log`。
 
+## [0.3.6] - 2026-12-16
+
+**宿主 0.3.0-rc.3 复核后的缺陷修复版**。桌面端（Electron 内置宿主 0.3.0-rc.3）与独立
+`dsh web`（同一宿主版本；隔离 `DSH_HOME` + 出厂 web 模板 + 本地假 OpenAI 兼容服务）复核：
+核心补写链在 rc.3 上仍可用（网页端实跑 `turn=1` 仅 U+200B → `nudge SCHEDULED` →
+`nudge DELIVERED via send(next-turn,wakeup)` → `guard message claimed matched=true` →
+`turn=2` 可见正文）；本版修掉复核中确认的问题。单测 130 → **139 例**。
+
+### 修复
+
+- **认领日志的 `turn=` 记成了触发轮次**：`user/message` 的载荷是消息本体（没有顶层
+  `turn`），0.3.1 回落到 `lastNudgeTurn`，那是**上一个空回合**。rc.3 实跑中日志写
+  `guard message claimed turn=1`，而会话事件显示补写消息实际在 `turn=2` 被认领并开出
+  可见回复。现在订阅宿主 `agent/inbox/claimed { message, turn }`（rc.3 在
+  `inbox.claim()` 里先于 `session.append('user/message')` 发出），按补写消息 id 取真实
+  认领轮次；没有该通知时退回当前回合 `s.turn`，最后才退回 `lastNudgeTurn`。只影响日志
+  对账，不影响 `awaitingGuardTurn` 与补写行为。订阅失败按 `degraded contract` 记一行。
+- **段落自检的两处盲区**：
+  1. rc.3 的 `assemble()` 只要看到生效的 `complete:true` 段落，就把
+     `presentation.sections` 整个换成 `[completeSection]`。旧版在 layers 快速路径看到
+     `turn-recovery` 仍在册就直接写 `prompt section verify: ok (source=layers)`，从不调用
+     `assemble()`，收尾指令其实已被吞掉。现在先扫描 layers 中每个名字的生效定义
+     （同层同名注册数组的最后一条），发现 `complete:true` 就放弃 layers 结论、回落
+     `assemble()` 由真实装配结果定夺，并记下原因 `a complete prompt section is active
+     (it supersedes other sections)`。
+  2. 旧版 `sectionVisibleIn` 遍历数组、任意一条有正文就判可见；rc.3 实际是后注册覆盖
+     前者。现在只认最后一条生效登记（前有后空不再误报 ok，前空后有不再误报缺席）。
+     回落 `assemble()` 时排除 `retire:true` 的退场通知，并按 trim 后的正文判非空。
+- **普通消息的丢弃事件被逐条写成噪声**：rc.3 桌面端/网页端在编辑、替换或清理排队消息
+  时，对 `source.kind='user'` 的普通消息也发 `agent/inbox/discarded`。旧版每次都写
+  `inbox discarded: message … is not an in-flight nudge -> ignored`。现在只对
+  `source.kind='plugin:turn-recovery'` 但未登记在途的残留留一行
+  （`inbox discarded: turn-recovery-kind message … is not tracked as in-flight -> ignored`），
+  普通消息的丢弃事件完全静默；真正的在途补写被丢弃仍记 `nudge DISCARDED by host`。
+- **`scripts/check-metadata.mjs` 的一致性校验会自己跟自己比**：在已加载副本目录
+  （`~/.dsh/plugins/dsh-turn-recovery`）里运行时，`root` 与默认 `installed` 是同一路径，
+  旧版仍逐文件哈希比对并必然报「一致」。现在先按 realpath（Windows 大小写不敏感）判断
+  两边是否同一目录：普通运行明确打印「跳过，不能自己跟自己比」；若处于 `prepublishOnly`
+  发布门禁则直接失败，避免从安装目录误发布。只有两份不同目录时才做真实哈希比对。
+- **两份副本漂移**：工作副本 `D:\Users\34332\AI\dsh-turn-recovery` 此前停在 0.3.4，
+  已加载副本是 0.3.5。本版两处统一到 0.3.6，从工作副本运行 `npm run check` 会真正与
+  已加载副本比对 7 个文件。
+
+### 测试
+
+- `node test/guard.test.mjs` → **139 / 139 通过**（2026-12-16，node 24.22.3）。
+- 新增 0.3.6 回归：认领通知给出真实轮次（含 `user/message` 早于 `turn/start` 的场景）、
+  无认领通知时退回当前回合、layers 遇 `complete:true` 必须回落并报缺席、`complete:true`
+  但装配结果仍含本段时报 `ok (source=assemble)`、同层同名多次注册取最后一条的两个方向、
+  `retire:true` 与纯空白回落不计为生效、普通消息丢弃静默而同来源残留仍留痕。
+- `node scripts/check-metadata.mjs`：在安装副本目录运行明确打印「跳过（当前目录就是
+  已加载副本本身…）」；在同步后的工作副本运行通过真实哈希比对。
+
+## [0.3.5] - 2026-12-13
+
+**宿主 0.3.0-rc.1 适配版**。桌面端（Electron，宿主 `0.3.0-rc.1`）与 `dsh web`
+（同一宿主代码，`npm i @deepseek-ai/dsh@0.3.0-rc.1` 起的临时 profile）各实跑一次，
+复现并修掉 3 个问题。单测 126 → **130 例**。
+
+> 版本坐标：npm `@deepseek-ai/dsh` 的 `latest` 仍是 `0.2.2-rc.5`，桌面端装的是
+> `next`（`0.3.0-rc.1`）。也就是说 0.3.x 宿主只从桌面端进来，正是 0.3.4 交付说明里
+> "0.3.x 宿主不存在"这句假设失效的地方。
+
+### 修复
+
+- **段落自检误报 CONTRACT DRIFT（每次启动一条，真机上桌面端与 web 各一次）**：
+  宿主 0.3.0-rc.1 把 `systemPrompt.layers` 里段落的**值形状**从
+  `Map<name, {name, order, text}>` 改成 `Map<name, Array<{definition}>>`
+  （`section()` 现在把注册 push 进数组，装配时后注册的覆盖前者）。
+  插件仍读 `hit.text`，对数组恒为 `undefined` → 自检判「段落缺席」→
+  日志写「收尾指令到不了模型」，**而段落其实在 prompt 里**（实测：那段时间的
+  会话 system prompt 里就有这段原文）。现在按注册壳/裸定义两种形状取值，
+  函数形态的段落与读不懂的形状一律回落到 `assemble()` 定夺，不再冒充结论。
+- **"全局层查不到"被当成"缺席"**：`layers.merge(undefined, …)` 只覆盖全局层，
+  段落挂在某个 scope 上时旧写法会直接判缺席 —— 与上一条同类。
+  现在查不到就回落到 `assemble()`（它按 session 作用域装配），并把回落原因
+  写进日志（`section not in the global layer` / `layers registration shape
+  unrecognized` / `layers read threw (…)`），不再一律写 `layers unavailable`。
+- **`forked` 收尾被当成未知词表**：宿主 0.3.0 的 `TurnEndReasonMap` 新增
+  `forked`，`KNOWN_TURN_KINDS` 没跟上，于是 fork 一次会话就打一条
+  `CONTRACT DRIFT: unknown turn/end reason.kind="forked"`。行为本来没错
+  （forked 不在 `nudgeKinds`，照样不补写），但假漂移会把真漂移淹掉。
+
+### 修正
+
+- **profile 归因必须自证**：`profile=` 只读 `DSH_PROFILE*` 环境变量，而环境变量
+  会被子进程继承 —— 从桌面端宿主里起的 `dsh web` 会读到**父进程**的值。实测：
+  `DSH_HOME` 指向临时目录、profile 名叫 `etg` 的 web 宿主，日志写的是
+  `profile=desktop`。现在要求 `$DSH_HOME/profiles/<name>` 真实存在，否则标
+  `(?)` 并单独写一行 note；归因错了比空着更糟（会去翻错 profile 的配置）。
+
+### 测试
+
+- rig 新增 `__layers`：0.3.4 及更早的单测**从未走过 layers 分支**
+  （rig 没有 `layers`，永远回落 assemble），所以宿主换值形状这件事在
+  126 例全绿里完全隐形。新增 4 例：0.3.x 注册数组形状、0.2.x 裸定义形状、
+  全局层查不到时回落 assemble、`forked` 不报漂移。
+- `node test/guard.test.mjs` → **130 / 130 通过**（2026-12-13，node 24.22.3）。
+
+### 实机验证（宿主 0.3.0-rc.1）
+
+- 桌面端（Electron 0.3.0-rc.1，pid 38976）：修复前每次启动
+  `CONTRACT DRIFT: prompt section "turn-recovery" is absent …`（当天 7 次）。
+- `dsh web`（`@deepseek-ai/dsh@0.3.0-rc.1`，临时 profile + 本插件 link）：
+  修复前同样一句；修复后 `prompt section verify: ok (source=layers, name=turn-recovery)`。
+- 补写链路（headless profile + 本机假 OpenAI 兼容服务，首个响应只给 U+200B）：
+  `turn/end … empty=true` → `nudge SCHEDULED` → `inbox dedupe available`
+  → `nudge DELIVERED via send(next-turn,wakeup)` → `awaiting claim`。
+  一次性进程随即退出，`turn=2 kind=aborted`（CLI 收尾取消），故 `claimed`
+  仍为 0 —— 认领路径只能靠长驻会话证，历史证据见 0.3.4 的 13 次真机认领。
+
+### 已知未验证
+
+- 认领（`user/message` 对上补写 id）在 0.3.0-rc.1 上未直接观测到；
+  依赖 `source.kind` 与 `data.id`，宿主这两处本次核对未变。
+- `profiles/web` 已于 2026-12-13 装上本插件（`pnpm add link:…` +
+  `dsh.profile.bundles` 增项，原 `package.json` 备份为
+  `package.json.bak-before-turn-recovery-20261213`）；复刻该 profile 在
+  0.3.0-rc.1 上实跑通过：`version=0.3.5`、`prompt section verify: ok (source=layers)`。
+
 ## [0.3.4] - 2026-12-11
 
 **阈值合理性防护版**。起因是一次真实的 7 天静默事故（我自己造成的），它暴露了
