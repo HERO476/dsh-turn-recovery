@@ -2306,6 +2306,141 @@ test('0.3.6：回落 assemble 时正文只有空白也不算生效', async () =>
   rig.cleanup();
 });
 
+/** 0.3.7：scope 感知的宿主 layers 假体 —— global 打底，agent scope 同名覆盖（与 dsh-scope merge 一致）。 */
+const scopedLayersFor = (globalSections, scopedByAgent) => ({
+  merge: (scope, pick) => {
+    const merged = new Map(pick({ sections: globalSections }).entries());
+    if (scope !== undefined && scopedByAgent && scopedByAgent.has(scope)) {
+      for (const [name, value] of pick({ sections: scopedByAgent.get(scope) }).entries()) merged.set(name, value);
+    }
+    return merged;
+  },
+  chainLayers: () => [],
+});
+
+const TR_SECTION = [{ definition: { name: 'turn-recovery', order: 960, text: '每条回合都要留下正文' } }];
+const PERSONA_COMPLETE_SECTION = [{
+  definition: {
+    name: 'deployment:persona-prefix', order: 300,
+    text: '该助手为DeepSeek，由深度求索公司创造。', complete: true,
+  },
+}];
+
+test('0.3.7：agent scope 的 complete:true（聊天/极简预设）→ 首个 turn/start 报 (agent scope) 缺席，不得凭全局 layers 报 ok', async () => {
+  const globalSections = new Map([
+    ['turn-recovery', TR_SECTION],
+    ['deployment:persona-prefix', [{ definition: { name: 'deployment:persona-prefix', order: 300, text: '默认 persona' } }]],
+  ]);
+  const scopedByAgent = new WeakMap();
+  let assembleCalls = 0;
+  let assembleInput = null;
+  const rig = makeRig({
+    delayMs: 5,
+    __layers: scopedLayersFor(globalSections, scopedByAgent),
+    __assemble: (input) => {
+      assembleCalls += 1;
+      assembleInput = input;
+      return { sections: [{ name: 'deployment:persona-prefix', order: 300, text: '该助手为DeepSeek，由深度求索公司创造。', complete: true }] };
+    },
+  });
+  // 聊天/极简预设的 dsh-persona complete:true 挂在 agent scope（scope 键 = agent 对象）。
+  scopedByAgent.set(rig.agent, new Map([['deployment:persona-prefix', PERSONA_COMPLETE_SECTION]]));
+  await sleep(520);
+  // 启动时只验证了全局层：全局层看起来正常，不代表该 agent 的真实 prompt 有本段。
+  assert.match(rig.log(), /prompt section verify: ok \(source=layers, name=turn-recovery\)/);
+  rig.fire('turn/start', { turn: 1 });
+  assert.equal(assembleCalls, 1, 'agent scope 含 complete:true 时必须按该 scope 调 assemble 定夺');
+  assert.equal(assembleInput.scope, rig.agent);
+  assert.equal(assembleInput.session, rig.session);
+  assert.equal(assembleInput.agent, rig.agent);
+  assert.match(rig.log(), /CONTRACT DRIFT \(agent scope\): prompt section "turn-recovery" is absent from the agent-scoped prompt \(agent-scoped complete:true section\(s\): deployment:persona-prefix\)/);
+  assert.doesNotMatch(rig.log(), /prompt section verify \(agent scope\): ok/);
+  // 同一 agent 的后续回合不再重复调 assemble / 刷日志。
+  rig.fire('turn/start', { turn: 2 });
+  assert.equal(assembleCalls, 1);
+  assert.equal((rig.log().match(/CONTRACT DRIFT \(agent scope\)/g) || []).length, 1);
+  rig.cleanup();
+});
+
+test('0.3.7：标准预设（agent scope 无 complete）→ 按 agent scope 报 ok，且不触发 assemble', async () => {
+  const globalSections = new Map([['turn-recovery', TR_SECTION]]);
+  const scopedByAgent = new WeakMap();
+  let assembleCalls = 0;
+  const rig = makeRig({
+    delayMs: 5,
+    __layers: scopedLayersFor(globalSections, scopedByAgent),
+    __assemble: () => { assembleCalls += 1; return { sections: [] }; },
+  });
+  // 标准预设的 persona 不带 complete:true；scoped 层同名覆盖 global 的 persona。
+  scopedByAgent.set(rig.agent, new Map([['deployment:persona-prefix', [{ definition: { name: 'deployment:persona-prefix', order: 300, text: '标准 persona' } }]]]));
+  await sleep(520);
+  rig.fire('turn/start', { turn: 1 });
+  assert.equal(assembleCalls, 0, 'layers 能给出结论时不得调 assemble');
+  assert.match(rig.log(), /prompt section verify \(agent scope\): ok \(source=layers, name=turn-recovery\)/);
+  assert.doesNotMatch(rig.log(), /CONTRACT DRIFT/);
+  rig.fire('turn/start', { turn: 2 });
+  assert.equal((rig.log().match(/prompt section verify \(agent scope\): ok/g) || []).length, 1);
+  rig.cleanup();
+});
+
+test('0.3.7：同进程标准 agent 先 ok、聊天 agent 后到 → 按各自 scope 下结论，后者仍报 DRIFT', async () => {
+  const globalSections = new Map([['turn-recovery', TR_SECTION]]);
+  const scopedByAgent = new WeakMap();
+  const rig = makeRig({
+    delayMs: 5,
+    __layers: scopedLayersFor(globalSections, scopedByAgent),
+    __assemble: (input) => {
+      if (input && input.scope && scopedByAgent.get(input.scope)
+        && scopedByAgent.get(input.scope).has('deployment:persona-prefix')) {
+        return { sections: [{ name: 'deployment:persona-prefix', order: 300, text: '该助手为DeepSeek，由深度求索公司创造。', complete: true }] };
+      }
+      return { sections: [{ name: 'turn-recovery', order: 960, text: '每条回合都要留下正文' }] };
+    },
+  });
+  scopedByAgent.set(rig.agent, new Map()); // agent1 = 标准预设
+  rig.fire('turn/start', { turn: 1 });
+  assert.match(rig.log(), /prompt section verify \(agent scope\): ok \(source=layers, name=turn-recovery\)/);
+  // agent2 = 聊天预设（同一 host、不同 agent scope）
+  const session2 = { id: 'session-chat-2', header: { origin: 'session', delegationDepth: 0 } };
+  const agent2 = { session: session2, inbox: { nextTurn: [] }, send() {}, followup() {} };
+  scopedByAgent.set(agent2, new Map([['deployment:persona-prefix', PERSONA_COMPLETE_SECTION]]));
+  rig.handlers.get('agent/created')({ agent: agent2 });
+  rig.handlers.get('session/event')(session2, { type: 'turn/start', data: { turn: 1 }, seq: ++seq, time: Date.now() });
+  assert.match(rig.log(), /CONTRACT DRIFT \(agent scope\): prompt section "turn-recovery" is absent .* deployment:persona-prefix/);
+  rig.cleanup();
+});
+
+test('0.3.7：agent scope 同名空壳覆盖全局 turn-recovery（无 complete）→ 报 (agent scope) 缺席', async () => {
+  const globalSections = new Map([['turn-recovery', TR_SECTION]]);
+  const scopedByAgent = new WeakMap();
+  const rig = makeRig({
+    delayMs: 5,
+    __layers: scopedLayersFor(globalSections, scopedByAgent),
+    __assemble: () => ({ sections: [{ name: 'turn-recovery', order: 960, text: '   ' }] }),
+  });
+  scopedByAgent.set(rig.agent, new Map([['turn-recovery', [{ definition: { name: 'turn-recovery', order: 960, text: '   ' } }]]]));
+  rig.fire('turn/start', { turn: 1 });
+  assert.match(rig.log(), /CONTRACT DRIFT \(agent scope\): prompt section "turn-recovery" is absent from the agent-scoped prompt -> /);
+  assert.doesNotMatch(rig.log(), /prompt section verify \(agent scope\): ok/);
+  rig.cleanup();
+});
+
+test('0.3.7：layers 不可读时 agent scope 回落 assemble({session,scope:agent,agent}) 并据真实结果报 ok', async () => {
+  let assembleInput = null;
+  const rig = makeRig({
+    delayMs: 5,
+    __assemble: (input, sections) => {
+      assembleInput = input;
+      return { sections: sections.map((s) => ({ ...s })) };
+    },
+  });
+  rig.fire('turn/start', { turn: 1 });
+  assert.ok(assembleInput && assembleInput.scope === rig.agent
+    && assembleInput.session === rig.session && assembleInput.agent === rig.agent);
+  assert.match(rig.log(), /prompt section verify \(agent scope\): ok \(source=assemble, name=turn-recovery\)/);
+  rig.cleanup();
+});
+
 let failed = 0;
 for (const c of cases) {
   try {

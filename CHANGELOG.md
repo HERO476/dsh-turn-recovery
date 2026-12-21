@@ -7,6 +7,25 @@
 > `@nlflora/dsh-empty-turn-guard`）冲突，自 0.2.0 起更名为 `dsh-turn-recovery`。0.1.x 及更早的条目保留旧名原文，
 > 其提到的 `plugin:empty-turn-guard`、`empty-turn-guard.log` 等标识在 0.2.0 起分别改为 `plugin:turn-recovery`、`turn-recovery.log`。
 
+## [0.3.7] - 2026-12-21
+
+**宿主 0.3.0-rc.4（桌面端与独立 web）复核后的缺陷修复版**。0.3.6 只处理了「全局层有 complete:true 段落」的自检盲区；rc.4 实测确认聊天/极简预设的 `@deepseek-ai/dsh-persona { complete: true }` 挂在 **agent scope**，全局 layers 看不到它，于是收尾指令实际不进模型 prompt、自检却仍报 `prompt section verify: ok (source=layers)`。单测 139 → **144 例**。
+
+### 修复
+
+- **scoped complete:true 让收尾指令静默丢失且自检误报 ok（桌面端与网页端共用预设）**：`verifyPromptSectionVisible()` 原先只读 `layers.merge(undefined, ...)`（全局层）找 `complete === true`。rc.4 的 `presets/chat.patch.yml`、`presets/minimal.patch.yml` 用 `@deepseek-ai/dsh-persona` 且 `complete: true`，该 section 注册在按 agent 划分的 scoped layer（宿主 `assembleContextFor` 约定 `scope: agent`）。全局层里 `turn-recovery` 仍有正文且无全局 complete → 判 ok、从不回落 assemble；`assemble({})` 不带 scope 也看不到 scoped complete。实测（隔离 DSH_HOME + rc.4 web host + 假 OpenAI SSE + Playwright 真 UI）：聊天模式下发给模型的 system prompt 只有 persona 前缀、没有收尾指令，而日志仍是 `verify: ok (source=layers)`。现在：
+  1. 启动 400ms 后的全局检查保留（快速发现全局缺段/全局 complete）；
+  2. 每个 agent 的首个 `turn/start`（模型调用前）按其真实 scope 检查一次：`layers.merge(agent, ...)` 合并 global + 该 agent 的 scoped layer；发现 complete 或形状读不懂时回落 `assemble({ session: agent.session, scope: agent, agent })` 由真实装配结果定夺；
+  3. 结论写 `prompt section verify (agent scope): ok …` / `CONTRACT DRIFT (agent scope): prompt section "turn-recovery" is absent … (agent-scoped complete:true section(s): …)`；同一 agent 只验一次，每个进程每类结论只记一次（`WeakSet` + 有界 Set，避免每个新会话刷日志）；assemble 失败但 layers 已看到 scoped complete 时直接报缺席，不再吞成 skipped；
+  4. 行为不变：聊天/极简模式下补写链本身仍工作（补写是 user 消息），修复的是自检诚实性与告警。
+- **0.3.6 更正**：其「layers 里有 complete:true 不再报 ok」只对全局层成立；scoped complete 由本条覆盖。
+
+### 测试
+
+- `node test/guard.test.mjs` → **144 / 144 通过**（2026-12-21，node 24.22.3）。
+- 新增 5 例（0.3.7）：agent scope complete:true → 首个 turn/start 报 `(agent scope)` 缺席且 assemble 入参为 `{session, scope: agent, agent}`、同 agent 不重复验证；标准预设 scoped 无 complete → `(agent scope): ok (source=layers)` 且不调 assemble；同进程先标准 agent 后聊天 agent → 后者仍报 DRIFT；agent scope 同名空壳覆盖全局 turn-recovery → 报缺席；layers 不可读 → 回落 `assemble({session,scope:agent,agent})` 并报 ok。
+- 真机复核（rc.4 web，隔离 DSH_HOME）：标准模式 `verify (agent scope): ok (source=layers)`；聊天模式 `CONTRACT DRIFT (agent scope) … deployment:persona-prefix`，且补写链仍走通（`SCHEDULED → DELIVERED → claimed turn=2 → 可见正文`）。桌面端当前运行进程未重启，下次启动加载 0.3.7；桌面默认 `ptc` 预设无 complete:true。
+
 ## [0.3.6] - 2026-12-16
 
 **宿主 0.3.0-rc.3 复核后的缺陷修复版**。桌面端（Electron 内置宿主 0.3.0-rc.3）与独立
