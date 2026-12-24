@@ -2441,6 +2441,125 @@ test('0.3.7：layers 不可读时 agent scope 回落 assemble({session,scope:age
   rig.cleanup();
 });
 
+/** 0.4.0：给 rig 的 agent 补一个 scoped systemPrompt.context 能力（真实宿主 agent.ctx 的形状）。 */
+const withAgentContext = (rig, options = {}) => {
+  const registered = [];
+  const disposed = [];
+  let throwOnRegister = options.throwOnRegister === true;
+  rig.agent.ctx = {
+    systemPrompt: {
+      context: (definition) => {
+        if (throwOnRegister) throw new Error('context boom');
+        registered.push(definition);
+        return () => { disposed.push(definition.name); };
+      },
+    },
+  };
+  return { registered, disposed, setThrow: (v) => { throwOnRegister = v; } };
+};
+
+const completePresetAssembly = (contexts) => ({
+  sections: [{ name: 'deployment:persona-prefix', order: 300, text: '该助手为DeepSeek，由深度求索公司创造。', complete: true }],
+  contexts,
+});
+
+test('0.4.0：agent scope complete:true → 注册 required runtime-context 补位，并由真实装配确认 recovered', async () => {
+  const globalSections = new Map([['turn-recovery', TR_SECTION]]);
+  const scopedByAgent = new WeakMap();
+  const rig = makeRig({
+    delayMs: 5,
+    __layers: scopedLayersFor(globalSections, scopedByAgent),
+    __assemble: () => completePresetAssembly([{ name: 'turn-recovery', order: 960, text: '每条回合都要留下正文' }]),
+  });
+  scopedByAgent.set(rig.agent, new Map([['deployment:persona-prefix', PERSONA_COMPLETE_SECTION]]));
+  const fallback = withAgentContext(rig);
+  rig.fire('turn/start', { turn: 1 });
+  assert.equal(fallback.registered.length, 1, 'scoped complete 下应注册一个补位 context');
+  const def = fallback.registered[0];
+  assert.equal(def.name, 'turn-recovery');
+  assert.equal(def.required, true);
+  assert.equal(def.interpolate, false);
+  assert.ok(String(def.text).includes('回合收尾：必须留下看得见的正文'));
+  assert.match(rig.log(), /prompt section verify \(agent scope\): recovered via required runtime-context \(complete:true section\(s\): deployment:persona-prefix/);
+  assert.doesNotMatch(rig.log(), /CONTRACT DRIFT \(agent scope\)/);
+  // 同一 agent 只注册一次。
+  rig.fire('turn/start', { turn: 2 });
+  assert.equal(fallback.registered.length, 1);
+  rig.cleanup();
+});
+
+test('0.4.0：补位 context 未出现在真实装配结果 → 不谎报 recovered，仍报 DRIFT', async () => {
+  const globalSections = new Map([['turn-recovery', TR_SECTION]]);
+  const scopedByAgent = new WeakMap();
+  const rig = makeRig({
+    delayMs: 5,
+    __layers: scopedLayersFor(globalSections, scopedByAgent),
+    __assemble: () => completePresetAssembly([]),
+  });
+  scopedByAgent.set(rig.agent, new Map([['deployment:persona-prefix', PERSONA_COMPLETE_SECTION]]));
+  withAgentContext(rig);
+  rig.fire('turn/start', { turn: 1 });
+  assert.doesNotMatch(rig.log(), /recovered via required runtime-context/);
+  assert.match(rig.log(), /CONTRACT DRIFT \(agent scope\): prompt section "turn-recovery" is absent/);
+  rig.cleanup();
+});
+
+test('0.4.0：agent.ctx 注册补位失败 → 记一行失败并退回 DRIFT，不拖垮判定链', async () => {
+  const globalSections = new Map([['turn-recovery', TR_SECTION]]);
+  const scopedByAgent = new WeakMap();
+  const rig = makeRig({
+    delayMs: 5,
+    __layers: scopedLayersFor(globalSections, scopedByAgent),
+    __assemble: () => completePresetAssembly([]),
+  });
+  scopedByAgent.set(rig.agent, new Map([['deployment:persona-prefix', PERSONA_COMPLETE_SECTION]]));
+  withAgentContext(rig, { throwOnRegister: true });
+  rig.fire('turn/start', { turn: 1 });
+  assert.match(rig.log(), /instruction runtime-context fallback FAILED \(agent scope; complete:deployment:persona-prefix\)/);
+  assert.match(rig.log(), /CONTRACT DRIFT \(agent scope\)/);
+  rig.cleanup();
+});
+
+test('0.4.0：injectInstructionInCompletePresets:false → 不注册补位，只报 DRIFT（旧行为可回退）', async () => {
+  const globalSections = new Map([['turn-recovery', TR_SECTION]]);
+  const scopedByAgent = new WeakMap();
+  const rig = makeRig({
+    delayMs: 5,
+    injectInstructionInCompletePresets: false,
+    __layers: scopedLayersFor(globalSections, scopedByAgent),
+    __assemble: () => completePresetAssembly([{ name: 'turn-recovery', order: 960, text: '每条回合都要留下正文' }]),
+  });
+  scopedByAgent.set(rig.agent, new Map([['deployment:persona-prefix', PERSONA_COMPLETE_SECTION]]));
+  const fallback = withAgentContext(rig);
+  rig.fire('turn/start', { turn: 1 });
+  assert.equal(fallback.registered.length, 0);
+  assert.match(rig.log(), /CONTRACT DRIFT \(agent scope\)/);
+  rig.cleanup();
+});
+
+test('0.4.0：子代理会话被 sessionScope 过滤，但收尾指令补位仍必须执行', async () => {
+  const globalSections = new Map([['turn-recovery', TR_SECTION]]);
+  const scopedByAgent = new WeakMap();
+  const rig = makeRig({
+    delayMs: 5,
+    __layers: scopedLayersFor(globalSections, scopedByAgent),
+    __assemble: () => completePresetAssembly([{ name: 'turn-recovery', order: 960, text: '每条回合都要留下正文' }]),
+  });
+  // 子代理会话：header 明确说 subagent；默认 sessionScope=root 会过滤补写判定。
+  const subSession = { id: 'session-sub-1', header: { origin: 'subagent', delegationDepth: 1 } };
+  const subAgent = { session: subSession, inbox: { nextTurn: [] }, send() {}, followup() {} };
+  scopedByAgent.set(subAgent, new Map([['deployment:persona-prefix', PERSONA_COMPLETE_SECTION]]));
+  const fallback = withAgentContext(rig);
+  // 把补位能力挂到 subAgent 上（withAgentContext 只给 rig.agent 挂；这里手动复制）。
+  subAgent.ctx = rig.agent.ctx;
+  rig.handlers.get('agent/created')({ agent: subAgent });
+  rig.handlers.get('session/event')(subSession, { type: 'turn/start', data: { turn: 1 }, seq: ++seq, time: Date.now() });
+  assert.match(rig.log(), /skip scope: non-root session session-sub-/);
+  assert.equal(fallback.registered.length, 1, '子代理会话也必须补位，否则收尾指令对它缺失');
+  assert.match(rig.log(), /recovered via required runtime-context/);
+  rig.cleanup();
+});
+
 let failed = 0;
 for (const c of cases) {
   try {

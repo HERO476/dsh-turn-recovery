@@ -7,6 +7,27 @@
 > `@nlflora/dsh-empty-turn-guard`）冲突，自 0.2.0 起更名为 `dsh-turn-recovery`。0.1.x 及更早的条目保留旧名原文，
 > 其提到的 `plugin:empty-turn-guard`、`empty-turn-guard.log` 等标识在 0.2.0 起分别改为 `plugin:turn-recovery`、`turn-recovery.log`。
 
+## [0.4.0] - 2026-12-24
+
+**rc.5 复核后的补位修复版**：0.3.7 只能把聊天/极简预设吞掉收尾指令这件事**如实报出来**（`CONTRACT DRIFT (agent scope)`），但指令仍进不了模型。本版利用 rc.5 宿主「complete 只替换 sections、不丢 contexts」的语义，在检测到 scoped complete:true 后按该 agent 的 ctx 注册 **required runtime-context 补位**，让收尾指令真正到达模型。单测 144 → **149 例**。
+
+### 修复
+
+- **聊天/极简模式收尾指令真正补位**：`dsh-system-prompt` 的 `assemble()` 在 complete section 生效时只改 `presentation.sections`，`contexts` 原样保留；且 `PromptContext.required === true` 的条目在 `suppressRuntimeContext()`（预设 `includeRuntimeContext:false`）下仍会进入 `refreshContext`。插件现在在 agent-scope 自检发现 scoped `complete:true` 时：
+  1. 通过 `agent.ctx.systemPrompt.context({ name:'turn-recovery', order:960, text:<收尾指令>, interpolate:false, required:true })` 注册补位；
+  2. 用真实 `assemble({ session, scope: agent, agent })` 的 **contexts** 确认本段在列（不是只看注册成功）；
+  3. 确认后记 `prompt section verify (agent scope): recovered via required runtime-context (complete:true section(s): …; closing instruction delivered as session context, name=turn-recovery)`；装配不确认或注册失败则仍记 DRIFT / `instruction runtime-context fallback FAILED`，不谎报；
+  4. 每个 agent 只注册一次，`agent/disposed` 时释放；标准/ptc/cordis 预设（无 complete）不注册、不重复注入。
+- **子代理会话也补位（自检前移到 sessionScope 之前）**：收尾指令是进程级段落，子代理 prompt 同样会被 scoped complete 吞掉；`sessionScope` 只该决定「要不要补写」，不该决定「收尾指令要不要进这个 agent 的 prompt」。现在 `turn/start` 的 agent-scope 自检/补位发生在 `sessionInScope()` 过滤之前。
+- **新增配置 `injectInstructionInCompletePresets`（默认 true）**：设为 false 可退回 0.3.7 的「只告警、不补位」行为。配置类型表同步加入该键。
+
+### 测试
+
+- `node test/guard.test.mjs` → **149 / 149 通过**（2026-12-24，node 24.22.3）。新增 5 例：scoped complete → 注册 `required:true, interpolate:false` 补位并由 contexts 确认 recovered；补位未出现在 contexts → 仍报 DRIFT；agent.ctx 注册抛错 → 记 FAILED 并退回 DRIFT；`injectInstructionInCompletePresets:false` → 不注册补位；子代理会话被 `sessionScope` 过滤时补位仍执行。
+- rc.5 隔离 web 真机（真实 `dsh-desktop-host/lib/cli.js --profile web` + 假 OpenAI SSE + Playwright 真 UI）：
+  - 聊天模式 chat：日志 `recovered via required runtime-context … deployment:persona-prefix`；发给模型的请求 `hasGuardInstruction=true`（此前 rc.5/0.3.7 为 false）；补写链完整（`SCHEDULED → DELIVERED → claimed turn=2`，UI 2 轮 2 步）。
+  - 标准模式：仍 `verify (agent scope): ok (source=layers)`，不注册补位，无重复注入；补写链完整。
+
 ## [0.3.7] - 2026-12-21
 
 **宿主 0.3.0-rc.4（桌面端与独立 web）复核后的缺陷修复版**。0.3.6 只处理了「全局层有 complete:true 段落」的自检盲区；rc.4 实测确认聊天/极简预设的 `@deepseek-ai/dsh-persona { complete: true }` 挂在 **agent scope**，全局 layers 看不到它，于是收尾指令实际不进模型 prompt、自检却仍报 `prompt section verify: ok (source=layers)`。单测 139 → **144 例**。
