@@ -7,6 +7,30 @@
 > `@nlflora/dsh-empty-turn-guard`）冲突，自 0.2.0 起更名为 `dsh-turn-recovery`。0.1.x 及更早的条目保留旧名原文，
 > 其提到的 `plugin:empty-turn-guard`、`empty-turn-guard.log` 等标识在 0.2.0 起分别改为 `plugin:turn-recovery`、`turn-recovery.log`。
 
+## [0.4.1] - 2026-12-27
+
+**宿主 0.4.0-rc.1（桌面端与 npm `next` 网页端）复核后的门槛修复版**。0.4.0 只在 0.3.0-rc.5 上验证过；桌面端 2026-12-27 重启进入 0.4.0-rc.1 后，`dsh-app-boot` 用 `engines.dsh` 判定兼容，`<0.4.0-0` 不覆盖 `0.4.0-rc.1`，整个 bundle 被跳过（stderr 一行 `skipping profile bundle "dsh-turn-recovery"`，日志里没有任何激活记录）。
+
+### 修复
+
+- **`engines.dsh` 上界 `<0.4.0-0` → `<0.5.0-0`**：逐项核对 0.4.0-rc.1 宿主源码并实跑，插件依赖的契约仍兼容，放宽门槛使桌面端与 `next` 网页端重新加载本插件。
+- `package.json` 版本升到 0.4.1；README 门槛说明同步。
+
+### 实测（宿主 0.4.0-rc.1，2026-12-27）
+
+- 静态契约：`dsh-system-prompt` 的 `section()` 仍是数组注册、`complete:true` 只替换 sections、`required:true` context 在 `suppressRuntimeContext` 下保留；`dsh-app-boot` 用 `semver.satisfies(runtime, range, {includePrerelease:true})` 判定 `engines.dsh`，不满足且无 `compatibility.json` 精确版本豁免即跳过。`dsh-agent-loop` 的 `agent.send(message,'next-turn',true)` / `inbox.nextTurn` / `agent/inbox/claimed {message, turn}` / `agent/inbox/discarded {message}` 仍在；`TurnEndReasonMap` 仍为 7 种（含 `forked`），`MessageSourceMap` 新增来源都不在前台白名单（按后台处理）。
+- 隔离 `DSH_HOME` + 0.4.0-rc.1 CLI（web profile 指到本插件）：
+  - 未放宽前：`dsh: skipping profile bundle "dsh-turn-recovery": … requirements {"engines.dsh":">=0.2.1-rc.1 <0.4.0-0"} … Exact-version exemption: not active.`
+  - 放宽后：`--dump-config` 出现 `# == dsh-turn-recovery` / `- id: turn-recovery`；headless 真跑（本机假 OpenAI SSE，首个响应仅 U+200B）：`plugin activated version=0.4.0 …`（探针副本）、`prompt section verify (agent scope): ok (source=layers)`、`turn/end turn=1 kind=completed empty=true` → `nudge SCHEDULED`（一次性进程稍后退出，`nudge LOST: agent disposed before delivery`，与历史结论一致；delivered/claimed 仍需长驻会话）。
+- **0.4.0-rc.1 web 真 UI（2026-12-27 17:19，隔离 `DSH_HOME`，`dsh --profile web --host 127.0.0.1 --port 19040 --no-open` + 假 OpenAI SSE + Playwright chromium channel，插件 0.4.1）**：标准 / 聊天 / 极简三种预设各发一条消息触发空回合（首个响应仅 U+200B）。三路均：`turn/end … empty=true` → `nudge SCHEDULED` → `nudge DELIVERED via send(next-turn,wakeup)` → `guard message claimed turn=2 matched=true`，UI 显示补写后的可见正文；标准模式请求 `guardInSys=true`，聊天/极简（`complete:true` 预设）请求 `guardInSys=false, guardAnywhere=true`（收尾指令经 required runtime-context 送达）且日志记 `recovered via required runtime-context (complete:true section(s): deployment:persona-prefix; …)`。插件日志无 `CONTRACT DRIFT` / `SUSPICIOUS` / `FAILED`。
+- 对照：npm `latest` 0.3.0-rc.5 的 `dsh --profile web --dump-config` 正常挂载本插件（无 skip）；`next` 0.4.0-rc.1 与桌面端同样的跳过问题，由本版修复。
+- **桌面端**：0.4.1 写入后，桌面 host 进程（pid 19944）已于 17:33:35（09:33:35Z）重新加载插件：日志 `plugin activated: pid=19944 version=0.4.1 enabled=true instruction=true dryRun=false profile=? fp=d62ff2a4`、`prompt section registered: order=960 chars=222`、`guard armed (instruction=registered, uptime=4ms)`、`prompt section verify: ok (source=layers, name=turn-recovery)`；当前桌面会话的 system prompt 里已出现「回合收尾：必须留下看得见的正文」段。
+
+### 测试
+
+- `node test/guard.test.mjs` → **150 / 150 通过**（2026-12-27，node 24.22.3）；新增 1 例：`engines.dsh` 上界必须覆盖 `0.4.0-rc.1`。
+- `node scripts/check-metadata.mjs` 通过（上界格式 x.y.z-0；双副本 7 文件一致）。
+
 ## [0.4.0] - 2026-12-24
 
 **rc.5 复核后的补位修复版**：0.3.7 只能把聊天/极简预设吞掉收尾指令这件事**如实报出来**（`CONTRACT DRIFT (agent scope)`），但指令仍进不了模型。本版利用 rc.5 宿主「complete 只替换 sections、不丢 contexts」的语义，在检测到 scoped complete:true 后按该 agent 的 ctx 注册 **required runtime-context 补位**，让收尾指令真正到达模型。单测 144 → **149 例**。

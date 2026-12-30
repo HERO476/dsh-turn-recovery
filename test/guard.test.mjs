@@ -2560,6 +2560,22 @@ test('0.4.0：子代理会话被 sessionScope 过滤，但收尾指令补位仍�
   rig.cleanup();
 });
 
+test('0.4.1：engines.dsh 上界必须覆盖宿主 0.4.0-rc.1（否则宿主会静默跳过整个 bundle）', async () => {
+  const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  const range = pkg.engines && pkg.engines.dsh;
+  assert.equal(typeof range, 'string', 'engines.dsh 必须是字符串');
+  const m = /^>=(\d+)\.(\d+)\.(\d+)-[0-9A-Za-z.-]+\s+<(\d+)\.(\d+)\.(\d+)-0$/.exec(range.trim());
+  assert.ok(m, 'engines.dsh 应为 ">=x.y.z-rc\… <X.Y.Z-0" 形式，实际: ' + range);
+  const lower = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const upper = [Number(m[4]), Number(m[5]), Number(m[6])];
+  const host = [0, 4, 0]; // 0.4.0-rc.1
+  const cmp = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+  assert.ok(cmp(host, lower) >= 0, 'engines.dsh 下界不能高于 0.4.0-rc.1');
+  assert.ok(cmp(host, upper) < 0, 'engines.dsh 上界必须包含 0.4.0-rc.1（上界 ' + upper.join('.') + ' 不覆盖它）');
+  assert.ok(/^0\.4\.\d+$/.test(pkg.version) && cmp(pkg.version.split('.').map(Number), [0, 4, 0]) >= 0,
+    '修复版版本号应在 0.4.x：' + pkg.version);
+});
+
 let failed = 0;
 for (const c of cases) {
   try {
